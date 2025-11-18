@@ -121,7 +121,8 @@ plotMDS(
   col = factor(y$samples$stranded_unstranded_rnaseq),
   pch = 19,
   main = "By Batch",
-  gene.selection = "common"
+  gene.selection = "common",
+  top = 1e3
 )
 legend("topright", legend = c("stranded", "unstranded"), col = palette()[1:2], pch = 19)
 dev.off()

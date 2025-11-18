@@ -21,7 +21,7 @@ datafiles <- here("results", "PRJNA356761", "data-files", "01")
 figures <- here("results", "PRJNA356761", "figures", "01")
 rdsfiles <- here("results", "PRJNA356761", "rds-files", "01")
 
-invisible(sapply(c(datafiles, figures, rdsfiles), dir.create, showWarnings=F, recursive=T))
+invisible(sapply(c(datafiles, figures, rdsfiles), dir.create, showWarnings = F, recursive = T))
 ```
 
 ## Read in `rmskProfiler` counts
@@ -43,7 +43,7 @@ metadata <- janitor::clean_names(metadata)
 Align with SE object and add as object metadata
 
 ```{r}
-setDF(metadata, rownames=metadata$geo_accession_exp)
+setDF(metadata, rownames = metadata$geo_accession_exp)
 metadata <- metadata[colnames(se), ]
 colData(se) <- cbind(colData(se), metadata)
 ```
@@ -58,11 +58,13 @@ se <- se[, se$response != "UNK"]
 
 ```{r}
 # Select hash IDs in exons to drop
-drop_te <- subset(rowData(se), 
-  !is.na(Hash) & (hasUnstrandedExonic == TRUE | hasUnstranded3UTR == TRUE | hasUnstranded5UTR == TRUE),
+drop_te <- subset(
+  rowData(se),
+  !is.na(Hash) &
+    (hasUnstrandedExonic == TRUE | hasUnstranded3UTR == TRUE | hasUnstranded5UTR == TRUE),
   select = "Hash",
   drop = TRUE
-  )
+)
 
 se <- se[!rownames(se) %chin% drop_te, ]
 ```
@@ -76,7 +78,7 @@ y <- SE2DGEList(se)
 y$samples$group <- y$samples$response
 
 keep <- filterByExpr(y)
-y <- y[keep,,keep.lib.sizes=FALSE]
+y <- y[keep, , keep.lib.sizes = FALSE]
 ```
 
 ### Compute TMM scaling factors
@@ -88,100 +90,126 @@ y <- normLibSizes(y)
 Show the MDS plot of the normalized counts. 
 
 ```{r}
-png(here(figures, "mds.png"), width=6, height=5, units="in", res=300)
-plotMDS(y, col=factor(y$samples$group), pch=19, main="By Response")
-legend("bottomleft", legend=c("PD", "PRCR", "SD"), col=palette()[1:3], pch=19)
+png(here(figures, "mds.png"), width = 6, height = 5, units = "in", res = 300)
+plotMDS(y, col = factor(y$samples$group), pch = 19, main = "By Response")
+legend("bottomleft", legend = c("PD", "PRCR", "SD"), col = palette()[1:3], pch = 19)
 dev.off()
 ```
 
 Show QC plots
 
 ```{r}
-lcpm <- cpm(y, log=TRUE)
+lcpm <- cpm(y, log = TRUE)
 
-coriell::plot_boxplot(lcpm, metadata=y$samples, fillBy="response", rle=TRUE)
-ggsave(here(figures, "rle-boxplot.png"), width=9, height=6)
+png(here(figures, "rle-boxplot.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_boxplot2(lcpm, metadata = y$samples, fill_by = "response", rle = TRUE)
+dev.off()
 
-coriell::plot_density(lcpm, metadata=y$samples, colBy="response")
-ggsave(here(figures, "lib-density.png"), width=9, height=6)
+png(here(figures, "lib-density.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_density2(lcpm, metadata = y$samples, col_by = "response")
+dev.off()
 ```
 
 ### Perform DE testing
 
 ```{r}
-design <- model.matrix(~0 + group, data=y$samples)
+design <- model.matrix(~ 0 + group, data = y$samples)
 colnames(design) <- gsub("group", "", colnames(design))
 
 cm <- makeContrasts(
-    prcr_vs_pd = PRCR - PD,
-    prcr_vs_sd = PRCR - SD,
-    sd_vs_pd = SD - PD,
-    levels = design 
+  prcr_vs_pd = PRCR - PD,
+  prcr_vs_sd = PRCR - SD,
+  sd_vs_pd = SD - PD,
+  levels = design
 )
 
-fit <- glmQLFit(y, design=design, robust=TRUE)
+fit <- glmQLFit(y, design = design, robust = TRUE)
 
 # Test for differential expression
-prcr_vs_pd <- glmQLFTest(fit, contrast=cm[, "prcr_vs_pd"]) 
-prcr_vs_sd <- glmQLFTest(fit, contrast=cm[, "prcr_vs_sd"])
-sd_vs_pd <- glmQLFTest(fit, contrast=cm[, "sd_vs_pd"])
+prcr_vs_pd <- glmQLFTest(fit, contrast = cm[, "prcr_vs_pd"])
+prcr_vs_sd <- glmQLFTest(fit, contrast = cm[, "prcr_vs_sd"])
+sd_vs_pd <- glmQLFTest(fit, contrast = cm[, "sd_vs_pd"])
 
 # Combine all results into a list of data.frames
 results <- list(
-    "PRCR_vs_PD" = edger_to_df(prcr_vs_pd),
-    "PRCR_vs_SD" = edger_to_df(prcr_vs_sd),
-    "SD_vs_PD" = edger_to_df(sd_vs_pd)
-    )
+  "PRCR_vs_PD" = edger_to_df(prcr_vs_pd),
+  "PRCR_vs_SD" = edger_to_df(prcr_vs_sd),
+  "SD_vs_PD" = edger_to_df(sd_vs_pd)
+)
 ```
 
 Show differential expression plots
 
 ```{r}
 # Transcripts
-v1 <- plot_volcano(subset(results[[1]], feature_id %like% "^ENST"), x_axis_limits=c(-10, 10), y_axis_limits=c(0, 12)) + 
+v1 <- plot_volcano(
+  subset(results[[1]], feature_id %like% "^ENST"),
+  x_axis_limits = c(-10, 10),
+  y_axis_limits = c(0, 12)
+) +
   labs(title = "PRCR vs PD")
-v2 <- plot_volcano(subset(results[[2]], feature_id %like% "^ENST"), x_axis_limits=c(-10, 10), y_axis_limits=c(0, 12)) + 
+v2 <- plot_volcano(
+  subset(results[[2]], feature_id %like% "^ENST"),
+  x_axis_limits = c(-10, 10),
+  y_axis_limits = c(0, 12)
+) +
   labs(title = "PRCR vs SD")
-v3 <- plot_volcano(subset(results[[3]], feature_id %like% "^ENST"), x_axis_limits=c(-10, 10), y_axis_limits=c(0, 12)) + 
+v3 <- plot_volcano(
+  subset(results[[3]], feature_id %like% "^ENST"),
+  x_axis_limits = c(-10, 10),
+  y_axis_limits = c(0, 12)
+) +
   labs(title = "SD vs PD")
 
-m1 <- plot_md(subset(results[[1]], feature_id %like% "^ENST"), y_axis_limits=c(-10, 10)) + 
+m1 <- plot_md(subset(results[[1]], feature_id %like% "^ENST"), y_axis_limits = c(-10, 10)) +
   labs(title = "PRCR vs PD")
-m2 <- plot_md(subset(results[[2]], feature_id %like% "^ENST"), y_axis_limits=c(-10, 10)) + 
+m2 <- plot_md(subset(results[[2]], feature_id %like% "^ENST"), y_axis_limits = c(-10, 10)) +
   labs(title = "PRCR vs SD")
-m3 <- plot_md(subset(results[[3]], feature_id %like% "^ENST"), y_axis_limits=c(-10, 10)) + 
+m3 <- plot_md(subset(results[[3]], feature_id %like% "^ENST"), y_axis_limits = c(-10, 10)) +
   labs(title = "SD vs PD")
 
 (v1 | v2 | v3) / (m1 | m2 | m3)
-ggsave(here(figures, "differential-expression_tx.png"), width=18, height=10)
+ggsave(here(figures, "differential-expression_tx.png"), width = 18, height = 10)
 
 # TEs
-v1 <- plot_volcano(subset(results[[1]], !feature_id %like% "^ENST"), x_axis_limits=c(-6, 6), y_axis_limits=c(0, 6)) + 
+v1 <- plot_volcano(
+  subset(results[[1]], !feature_id %like% "^ENST"),
+  x_axis_limits = c(-6, 6),
+  y_axis_limits = c(0, 6)
+) +
   labs(title = "PRCR vs PD")
-v2 <- plot_volcano(subset(results[[2]], !feature_id %like% "^ENST"), x_axis_limits=c(-6, 6), y_axis_limits=c(0, 6)) + 
+v2 <- plot_volcano(
+  subset(results[[2]], !feature_id %like% "^ENST"),
+  x_axis_limits = c(-6, 6),
+  y_axis_limits = c(0, 6)
+) +
   labs(title = "PRCR vs SD")
-v3 <- plot_volcano(subset(results[[3]], !feature_id %like% "^ENST"), x_axis_limits=c(-6, 6), y_axis_limits=c(0, 6)) + 
+v3 <- plot_volcano(
+  subset(results[[3]], !feature_id %like% "^ENST"),
+  x_axis_limits = c(-6, 6),
+  y_axis_limits = c(0, 6)
+) +
   labs(title = "SD vs PD")
 
-m1 <- plot_md(subset(results[[1]], !feature_id %like% "^ENST"), y_axis_limits=c(-6, 6)) + 
+m1 <- plot_md(subset(results[[1]], !feature_id %like% "^ENST"), y_axis_limits = c(-6, 6)) +
   labs(title = "PRCR vs PD")
-m2 <- plot_md(subset(results[[2]], !feature_id %like% "^ENST"), y_axis_limits=c(-6, 6)) + 
+m2 <- plot_md(subset(results[[2]], !feature_id %like% "^ENST"), y_axis_limits = c(-6, 6)) +
   labs(title = "PRCR vs SD")
-m3 <- plot_md(subset(results[[3]], !feature_id %like% "^ENST"), y_axis_limits=c(-6, 6)) + 
+m3 <- plot_md(subset(results[[3]], !feature_id %like% "^ENST"), y_axis_limits = c(-6, 6)) +
   labs(title = "SD vs PD")
 
 (v1 | v2 | v3) / (m1 | m2 | m3)
-ggsave(here(figures, "differential-expression_te.png"), width=18, height=10)
+ggsave(here(figures, "differential-expression_te.png"), width = 18, height = 10)
 ```
 
 ## Save the final SE object for meta-analysis
 
 ```{r}
 processed <- SummarizedExperiment(
-    assays = list(counts = y$counts, logcounts = lcpm),
-    colData = y$samples,
-    rowData = y$genes,
-    metadata = list(results=results, fit=fit, design=design)
+  assays = list(counts = y$counts, logcounts = lcpm),
+  colData = y$samples,
+  rowData = y$genes,
+  metadata = list(results = results, fit = fit, design = design)
 )
 
 saveRDS(processed, here(rdsfiles, "processed-se.rds"))
