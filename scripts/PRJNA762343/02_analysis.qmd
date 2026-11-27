@@ -1,0 +1,447 @@
+---
+title: PRJNA762343 Gene / TE Subfamily Analysis
+format: html
+author: Gennaro Calendo
+---
+
+Aggregate counts to genes and TE subfamilies and test for differential expression
+by relapse-free survival (RFS) status
+
+## Design notes
+
+What changed relative to `01_analysis.qmd`, and why:
+
+- **Contrast sign.** The original 01 used `rfs_censor` "1" as the reference
+  level, so `coef = 2` gave logFC = no event minus event while the result was
+  called `relapse_vs_norelapse` (01 has since been fixed to use "0" as the
+  reference). Here the reference is `no_event`, and `event_vs_noevent` means
+  higher in patients with an RFS event, the same sign as the fixed 01.
+- **Label fixed.** `rfs_censor == 1` is an RFS *event*: relapse **or death
+  without relapse**. This is the endpoint of the paper (Mamdani et al., Front
+  Oncol 2021, PMID 34604072). Four patients died without relapse
+  (GSM5574441, GSM5574442, GSM5574465, GSM5574467), so the variable is called
+  `rfs_event`, not "relapse".
+- **Outliers kept by default.** The 5 samples removed in 01 are all RFS events
+  (events go from 20/37 to 15/32). Salmon shows no technical problem with them
+  (82-89% mapping, ISR library type, depth within range). They now sit behind
+  `drop_outliers <- FALSE`. QC is drawn on all 37 samples before the toggle,
+  and voom sample weights down-weight noisy libraries instead of dropping them.
+- **Secondary contrast.** The primary endpoint of the trial is 1-year RFS.
+  `early_vs_noearly` compares an RFS event within 12 months (n = 10) against
+  everyone else (n = 27). Every censored patient has at least 12 months of
+  follow-up, so this split is well defined.
+- **Possible library batch.** The RNA-seq ID prefix (SL446 / SL462 / SL463)
+  may be a library batch. It is only weakly linked to outcome and is not
+  documented. It is shown on the MDS plot but is not in the model.
+- **Method.** Genes and TE subfamilies come from `rmskProfiler::aggregateCounts()`,
+  run after the exonic/UTR TE filter. DE uses limma `voomLmFit()` with sample
+  weights, not edgeR QL.
+
+## Set up
+
+```{r}
+suppressPackageStartupMessages(library(coriell))
+suppressPackageStartupMessages(library(here))
+suppressPackageStartupMessages(library(data.table))
+suppressPackageStartupMessages(library(ggplot2))
+suppressPackageStartupMessages(library(patchwork))
+suppressPackageStartupMessages(library(SummarizedExperiment))
+suppressPackageStartupMessages(library(edgeR))
+suppressPackageStartupMessages(library(rmskProfiler))
+
+datafiles <- here("results", "PRJNA762343", "data-files", "02")
+figures <- here("results", "PRJNA762343", "figures", "02")
+rdsfiles <- here("results", "PRJNA762343", "rds-files", "02")
+
+invisible(sapply(c(datafiles, figures, rdsfiles), dir.create, showWarnings = F, recursive = T))
+
+cache_dir <- "/mnt/data/references/GRCh38/rmskProfiler/resources"
+
+# Outliers from 01 (RLE boxplot and densities). NOTE: all 5 are RFS events
+drop_outliers <- FALSE
+outliers <- paste0("GSM55744", c(38, 46, 48, 55, 57))
+
+# Convert a limma fit into a data.frame with column names matching 01 / coriell plots
+limma_to_df <- function(fit, coef) {
+  tt <- limma::topTable(fit, coef = coef, number = Inf, sort.by = "none")
+  tt$feature_id <- rownames(tt)
+  data.table::setnames(
+    tt,
+    c("AveExpr", "P.Value", "adj.P.Val"),
+    c("logCPM", "PValue", "FDR"),
+    skip_absent = TRUE
+  )
+  tt$label <- data.table::fcoalesce(tt$gene_name, tt$feature_id)
+  tt[, c("feature_id", setdiff(names(tt), "feature_id"))]
+}
+```
+
+## Read in `rmskProfiler` counts
+
+`Ranges` is kept because `aggregateCounts()` needs it
+
+```{r}
+se <- readRDS(here("data", "PRJNA762343", "03_rmskProfiler", "se.rds"))
+```
+
+## Read in metadata and align with SE
+
+```{r}
+metadata <- fread(here("doc", "PRJNA762343_SraRunTable.csv"))
+metadata <- janitor::clean_names(metadata)
+```
+
+They did not include clinical data in run info. Read in from GEO and supp info
+
+```{r}
+clinical <- readxl::read_excel(here("doc", "GSE183924_Clinical_Data_with_CIBERSORT_analysis_for_GEO.xlsx"))
+clinical <- as.data.table(janitor::clean_names(clinical))
+
+metadata <- merge(
+  x = metadata,
+  y = clinical,
+  by = "patient_id",
+  all.x = TRUE
+)
+stopifnot(!anyDuplicated(metadata$geo_accession_exp))
+stopifnot(all(colnames(se) %in% metadata$geo_accession_exp))
+
+setDF(metadata, rownames = metadata$geo_accession_exp)
+metadata <- metadata[colnames(se), ]
+```
+
+Cross-check the patient and RNA-seq IDs embedded in the fastq file names
+
+```{r}
+samples <- fread(here("scripts", "PRJNA762343", "samples.csv"))
+samples <- samples[sample %chin% colnames(se)]
+samples[, patient_id := sub(".*_Patient_ID_(B012-[0-9]+)_.*", "\\1", basename(read1))]
+samples[, rna_seq_id := sub(".*_(SL[0-9]+)_Homo_sapiens.*", "\\1", basename(read1))]
+
+stopifnot(
+  identical(samples[match(colnames(se), sample), patient_id], metadata$patient_id),
+  identical(samples[match(colnames(se), sample), rna_seq_id], metadata$rna_seq_id)
+)
+```
+
+Recode the outcome. `rfs_censor == 1` is an RFS event (relapse or death without
+relapse) and 0 is censored
+
+```{r}
+metadata$rfs_event <- factor(
+  ifelse(metadata$rfs_censor == 1, "event", "no_event"),
+  levels = c("no_event", "event")
+)
+
+# Secondary: RFS event within 12 months (1-year RFS endpoint of the trial)
+metadata$rfs_early <- factor(
+  ifelse(metadata$rfs_censor == 1 & metadata$rfs_months < 12, "early_event", "no_early_event"),
+  levels = c("no_early_event", "early_event")
+)
+
+# Possible library batch from RNA-seq ID prefix. SL463 has only 2 samples so merge into SL462
+metadata$lib_batch <- substr(metadata$rna_seq_id, 1, 5)
+metadata$lib_batch[metadata$lib_batch == "SL463"] <- "SL462"
+metadata$lib_batch <- factor(metadata$lib_batch)
+
+stopifnot(
+  identical(rownames(metadata), colnames(se)),
+  !anyNA(metadata$rfs_event),
+  !anyNA(metadata$rfs_early),
+  !anyNA(metadata$lib_batch),
+  nrow(metadata) == 37,
+  sum(metadata$rfs_event == "event") == 20,
+  sum(metadata$rfs_early == "early_event") == 10
+)
+
+colData(se) <- cbind(colData(se), metadata)
+```
+
+## Remove any TEs within exons
+
+```{r}
+# Select hash IDs in exons to drop
+drop_te <- subset(
+  rowData(se),
+  !is.na(Hash) & (hasUnstrandedExonic == TRUE | hasUnstranded3UTR == TRUE | hasUnstranded5UTR == TRUE),
+  select = "Hash",
+  drop = TRUE
+)
+
+se <- se[!rownames(se) %chin% drop_te, ]
+```
+
+## Aggregate to genes and TE subfamilies
+
+```{r}
+agg <- aggregateCounts(
+  se,
+  species = "Hs",
+  te_level = "subfamily",
+  counts_from_abundance = "no",
+  cache = cache_dir
+)
+rowData(agg)$feature_type <- ifelse(grepl("^ENSG", rownames(agg)), "gene", "TE")
+
+stopifnot(identical(colnames(agg), colnames(se)))
+rm(se)
+invisible(gc())
+```
+
+## `edgeR` / `limma` pipeline
+
+### Create the DGEList
+
+`divide = TRUE` divides the summed counts by `rowData(agg)$Overdispersion` and
+sets `offset.prior` from the length assay. The aggregated overdispersion was
+estimated from all loci, so after the exon filter it is an approximation.
+
+```{r}
+y0 <- DGEListFromTximeta(
+  agg,
+  samples = as.data.frame(colData(agg)),
+  group = colData(agg)$rfs_event,
+  divide = TRUE
+)
+
+stopifnot(
+  isTRUE(y0$divided.counts),
+  !is.null(y0$offset.prior),
+  identical(rownames(y0$samples), colnames(y0)),
+  !anyNA(y0$samples$group)
+)
+```
+
+### QC on all samples
+
+Filter and normalize all 37 samples for QC, before applying the outlier toggle
+
+```{r}
+keep <- filterByExpr(y0, group = y0$samples$rfs_event)
+y_qc <- y0[keep, , keep.lib.sizes = FALSE]
+y_qc <- normLibSizes(y_qc)
+lcpm_qc <- cpm(y_qc, log = TRUE)
+```
+
+Library sizes
+
+```{r}
+png(here(figures, "lib-sizes.png"), width = 9, height = 5, units = "in", res = 300)
+par(mar = c(7, 4, 3, 1))
+barplot(
+  y_qc$samples$lib.size / 1e6,
+  names.arg = colnames(y_qc),
+  col = as.integer(y_qc$samples$rfs_event) + 1,
+  las = 2,
+  cex.names = 0.6,
+  ylab = "Library size (millions)",
+  main = "Library sizes (all samples)"
+)
+legend("topright", legend = levels(y_qc$samples$rfs_event), fill = seq_along(levels(y_qc$samples$rfs_event)) + 1)
+dev.off()
+```
+
+Show the MDS plots of the normalized counts. Outliers from 01 are marked with an open circle
+
+```{r}
+pch_qc <- ifelse(colnames(y_qc) %in% outliers, 1, 19)
+
+png(here(figures, "mds.png"), width = 12, height = 5, units = "in", res = 300)
+par(mfrow = c(1, 2))
+plotMDS(y_qc, col = as.integer(y_qc$samples$rfs_event), pch = pch_qc, main = "By RFS Event")
+legend("topright", legend = levels(y_qc$samples$rfs_event), col = palette()[seq_along(levels(y_qc$samples$rfs_event))], pch = 19)
+plotMDS(y_qc, col = as.integer(y_qc$samples$lib_batch), pch = pch_qc, main = "By Library Batch (RNA-seq ID prefix)")
+legend("topright", legend = levels(y_qc$samples$lib_batch), col = palette()[seq_along(levels(y_qc$samples$lib_batch))], pch = 19)
+dev.off()
+```
+
+Show QC plots
+
+```{r}
+png(here(figures, "rle-boxplot.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_boxplot2(lcpm_qc, metadata = y_qc$samples, fill_by = "rfs_event", rle = TRUE, las = 2)
+dev.off()
+
+png(here(figures, "lib-density.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_density2(lcpm_qc, metadata = y_qc$samples, col_by = "rfs_event")
+dev.off()
+```
+
+### Remove outlier samples (optional)
+
+Off by default. See Design notes
+
+```{r}
+y <- y0
+if (drop_outliers) {
+  y <- y[, !colnames(y) %in% outliers]
+}
+y$samples <- droplevels(y$samples)
+
+n_expected <- if (drop_outliers) c(no_event = 17, event = 15) else c(no_event = 17, event = 20)
+stopifnot(
+  identical(levels(y$samples$rfs_event), names(n_expected)),
+  all(table(y$samples$rfs_event)[names(n_expected)] == n_expected),
+  !anyNA(y$samples$rfs_event),
+  !anyNA(y$samples$rfs_early)
+)
+```
+
+### Filter for expression
+
+```{r}
+keep <- filterByExpr(y, group = y$samples$rfs_event)
+y <- y[keep, , keep.lib.sizes = FALSE]
+```
+
+### Compute TMM scaling factors
+
+```{r}
+y <- normLibSizes(y)
+lcpm <- cpm(y, log = TRUE)
+```
+
+### Perform DE testing
+
+Primary: RFS event vs no event. One tumor per patient, no pairing, so no blocking
+
+```{r}
+design <- model.matrix(~ 0 + rfs_event, data = y$samples)
+# Optional, only if MDS shows a library batch effect:
+# design <- model.matrix(~ 0 + rfs_event + lib_batch, data = y$samples)
+colnames(design) <- sub("^rfs_event", "", colnames(design))
+stopifnot(identical(rownames(design), colnames(y)), limma::is.fullrank(design))
+
+contrasts <- limma::makeContrasts(
+  event_vs_noevent = event - no_event,
+  levels = design
+)
+
+fit <- voomLmFit(y, design = design, sample.weights = TRUE)
+fit <- limma::contrasts.fit(fit, contrasts)
+fit <- limma::eBayes(fit, robust = TRUE)
+```
+
+Secondary: RFS event within 12 months vs not (1-year RFS endpoint)
+
+```{r}
+design_early <- model.matrix(~ 0 + rfs_early, data = y$samples)
+colnames(design_early) <- levels(y$samples$rfs_early)
+stopifnot(identical(rownames(design_early), colnames(y)), limma::is.fullrank(design_early))
+
+contrasts_early <- limma::makeContrasts(
+  early_vs_noearly = early_event - no_early_event,
+  levels = design_early
+)
+
+fit_early <- voomLmFit(y, design = design_early, sample.weights = TRUE)
+fit_early <- limma::contrasts.fit(fit_early, contrasts_early)
+fit_early <- limma::eBayes(fit_early, robust = TRUE)
+```
+
+Combine all results into a list of data.frames
+
+```{r}
+results <- list(
+  "event_vs_noevent" = limma_to_df(fit, coef = "event_vs_noevent"),
+  "early_vs_noearly" = limma_to_df(fit_early, coef = "early_vs_noearly")
+)
+
+for (nm in names(results)) {
+  fwrite(results[[nm]], here(datafiles, paste0(nm, ".tsv")), sep = "\t")
+}
+```
+
+Show the voom sample weights. Low weights complement the outlier toggle
+
+```{r}
+png(here(figures, "voom-sample-weights.png"), width = 9, height = 5, units = "in", res = 300)
+par(mar = c(7, 4, 3, 1))
+barplot(
+  fit$targets$sample.weight,
+  names.arg = colnames(y),
+  col = as.integer(y$samples$rfs_event) + 1,
+  las = 2,
+  cex.names = 0.6,
+  ylab = "Sample weight",
+  main = "voom sample weights (event_vs_noevent fit)"
+)
+abline(h = 1, lty = 2)
+legend("topright", legend = levels(y$samples$rfs_event), fill = seq_along(levels(y$samples$rfs_event)) + 1)
+dev.off()
+```
+
+Show differential expression plot
+
+```{r}
+titles <- c(
+  "event_vs_noevent" = "RFS Event vs No Event",
+  "early_vs_noearly" = "RFS Event < 12 mo vs Not"
+)
+
+# Genes
+png(here(figures, "differential-expression_gene.png"), width = 12, height = 12, units = "in", res = 300)
+par(mfrow = c(2, length(results)))
+for (nm in names(results)) {
+  coriell::plot_volcano2(
+    subset(results[[nm]], feature_type == "gene"),
+    lab = "label",
+    label_sig = TRUE,
+    main = titles[[nm]]
+  )
+}
+for (nm in names(results)) {
+  coriell::plot_md2(
+    subset(results[[nm]], feature_type == "gene"),
+    lab = "label",
+    label_sig = TRUE,
+    main = titles[[nm]]
+  )
+}
+dev.off()
+
+# TE subfamilies
+png(here(figures, "differential-expression_te-subfamily.png"), width = 12, height = 12, units = "in", res = 300)
+par(mfrow = c(2, length(results)))
+for (nm in names(results)) {
+  coriell::plot_volcano2(subset(results[[nm]], feature_type == "TE"), main = titles[[nm]])
+}
+for (nm in names(results)) {
+  coriell::plot_md2(subset(results[[nm]], feature_type == "TE"), main = titles[[nm]])
+}
+dev.off()
+```
+
+## Save the final SE object for meta-analysis
+
+```{r}
+design_notes <- c(
+  "Contrast event_vs_noevent: positive logFC = higher in patients with an RFS event. The original 01 'relapse_vs_norelapse' had the reverse sign (01 since fixed to reference '0').",
+  "rfs_event = rfs_censor == 1: relapse OR death without relapse (paper's RFS endpoint). 4 deaths without relapse: GSM5574441, GSM5574442, GSM5574465, GSM5574467.",
+  paste0(
+    "drop_outliers = ", drop_outliers, ". The 5 outliers from 01 (", paste(outliers, collapse = ", "),
+    ") are all RFS events; no technical failure found in salmon QC."
+  ),
+  "Binary RFS split ignores follow-up time (paper used Cox/KM). Censored follow-up ranges from 13.85 months.",
+  "Secondary contrast early_vs_noearly: RFS event within 12 months (10 of 37) vs not (1-year RFS endpoint).",
+  "Possible library batch (RNA-seq ID prefix SL446/SL462, SL463 merged into SL462) not modelled; check MDS.",
+  "All samples are post-chemoradiation surgical residual tumor, before adjuvant durvalumab; one sample per patient.",
+  "Counts aggregated to genes / TE subfamilies after removing exonic/UTR TE loci; aggregated overdispersion was estimated from all loci and is approximate.",
+  "DE: limma voomLmFit with sample weights and eBayes(robust = TRUE)."
+)
+
+processed <- SummarizedExperiment(
+  assays = list(counts = y$counts, logcounts = lcpm),
+  colData = y$samples,
+  rowData = y$genes,
+  metadata = list(
+    results = results,
+    fit = list(event_vs_noevent = fit, early_vs_noearly = fit_early),
+    design = list(event_vs_noevent = design, early_vs_noearly = design_early),
+    contrasts = list(event_vs_noevent = contrasts, early_vs_noearly = contrasts_early),
+    design_notes = design_notes
+  )
+)
+
+saveRDS(processed, here(rdsfiles, "processed-se.rds"))
+```

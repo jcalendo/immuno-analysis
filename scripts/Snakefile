@@ -40,6 +40,7 @@ def get_se_runs(wc):
 rule all:
   input:
     f"{RMSK_OUT}/se.rds",
+    f"{RMSK_OUT}/se-aggregated.rds",
     expand(f'{SALMON_OUT}/{{sample}}/quant.sf', sample=SAMPLES_PE),
     expand(f'{SALMON_OUT}/{{sample}}/quant.sf', sample=SAMPLES_SE)
 
@@ -143,10 +144,16 @@ rule import_quants:
     pe_quants = expand(f'{SALMON_OUT}/{{sample}}/quant.sf', sample=SAMPLES_PE),
     se_quants = expand(f'{SALMON_OUT}/{{sample}}/quant.sf', sample=SAMPLES_SE)
   output:
-    f"{RMSK_OUT}/se.rds"
+    se = f"{RMSK_OUT}/se.rds",
+    agg = f"{RMSK_OUT}/se-aggregated.rds"
+  log:
+    f"{RMSK_OUT}/importQuants.log"
   params:
     quant_dir = SALMON_OUT,
-    out_dir = RMSK_OUT
+    out_dir = RMSK_OUT,
+    cache_dir = config["rmskProfiler"]["cache_dir"],
+    species = config["rmskProfiler"]["species"],
+    te_level = config["rmskProfiler"]["te_level"]
   shell:
-    "Rscript /home/gennaro/data/20250713_immuno-analysis/scripts/importQuants.R {params.quant_dir} {params.out_dir}"
-
+    "Rscript /home/gennaro/data/20250713_immuno-analysis/scripts/importQuants.R "
+    "{params.quant_dir} {params.out_dir} {params.cache_dir} {params.species} {params.te_level} &> {log}"

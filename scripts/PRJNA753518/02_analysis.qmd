@@ -1,0 +1,378 @@
+---
+title: PRJNA753518 Gene / TE Subfamily Analysis
+format: html
+author: Gennaro Calendo
+---
+
+Differential expression of genes and TE subfamilies. Transcript and TE locus counts from
+`rmskProfiler` are aggregated with `rmskProfiler::aggregateCounts()` and tested with limma-voom.
+
+## Design notes
+
+The changes relative to `01_analysis.qmd` come from the design audit:
+
+- Data are thymic carcinoma FFPE tumours from the single-arm phase II pembrolizumab trial
+  NCT02364076 (He et al. 2021, *Cell Rep Med* 2:100392, GEO GSE181815). All 8 RNA-seq samples
+  are kept. The paper dropped PD1-019 and PD1-032 for poor RNA quality, and neither is in SRA,
+  so this is exactly the paper's 4 R vs 4 NR set. The 18 WES runs are excluded.
+- Response is no longer an `ifelse()` that defaults to "NR". It comes from an explicit patient
+  table (best response and sex from the paper's Table 1). The patient IDs are parsed from the
+  GEO sample titles embedded in the fastq names in `samples.csv`, and the script stops if any
+  sample is unmatched.
+- Primary model is `~group` (NR reference), giving `responder_vs_nonresponder` (positive logFC =
+  higher in responders). The paper reports NR vs R, so its logFC signs are flipped relative to
+  these.
+- Sex is imbalanced (NR 3F/1M, R 1F/3M) but not confounded. A sensitivity model `~sex + group`
+  is fit and stored, but it leaves only 5 residual df. Expect sex-chromosome genes
+  (XIST, chrY) among the unadjusted DE genes. PD-L1 is also imbalanced, but it is not adjusted
+  for because it is likely on the causal path.
+- The samples are assumed to be pre-treatment archival FFPE blocks. The paper says only that
+  FFPE blocks were selected for availability.
+- edgeR QL is replaced by `voomLmFit()` with sample weights, and the edgeR results are replaced
+  by `limma::topTable()` output renamed to the 01 column names.
+
+## Set up
+
+```{r}
+suppressPackageStartupMessages(library(coriell))
+suppressPackageStartupMessages(library(here))
+suppressPackageStartupMessages(library(data.table))
+suppressPackageStartupMessages(library(ggplot2))
+suppressPackageStartupMessages(library(patchwork))
+suppressPackageStartupMessages(library(SummarizedExperiment))
+suppressPackageStartupMessages(library(edgeR))
+suppressPackageStartupMessages(library(rmskProfiler))
+
+datafiles <- here("results", "PRJNA753518", "data-files", "02")
+figures <- here("results", "PRJNA753518", "figures", "02")
+rdsfiles <- here("results", "PRJNA753518", "rds-files", "02")
+
+invisible(sapply(c(datafiles, figures, rdsfiles), dir.create, showWarnings = F, recursive = T))
+
+cache_dir <- "/mnt/data/references/GRCh38/rmskProfiler/resources"
+
+# Convert limma topTable output to the column names used by edger_to_df() in 01
+limma_to_df <- function(fit, coef) {
+  tt <- limma::topTable(fit, coef = coef, number = Inf, sort.by = "none")
+  tt$feature_id <- rownames(tt)
+  data.table::setnames(
+    tt,
+    c("AveExpr", "P.Value", "adj.P.Val"),
+    c("logCPM", "PValue", "FDR"),
+    skip_absent = TRUE
+  )
+  tt$label <- data.table::fcoalesce(tt$gene_name, tt$feature_id)
+  tt[, c("feature_id", setdiff(names(tt), "feature_id"))]
+}
+```
+
+## Read in `rmskProfiler` counts
+
+`Ranges` is kept here because `aggregateCounts()` needs it.
+
+```{r}
+se <- readRDS(here("data", "PRJNA753518", "03_rmskProfiler", "se.rds"))
+```
+
+## Read in metadata and align with SE
+
+Keep only the RNA-seq runs. The other 18 runs in the BioProject are WES (Assay Type OTHER).
+
+```{r}
+metadata <- fread(here("doc", "PRJNA753518_SraRunTable.csv"))
+metadata <- janitor::clean_names(metadata)
+metadata <- metadata[assay_type == "RNA-Seq"]
+stopifnot(!anyDuplicated(metadata$geo_accession_exp))
+```
+
+The run table has no sample title, so the patient ID is parsed from the GEO sample title in the
+fastq file names, e.g. `SRR15409683_GSM5512434_PD1-001-KH_RNA_...` is patient PD1-001.
+
+```{r}
+samples <- fread(here("scripts", "PRJNA753518", "samples.csv"))
+samples[, title := sub("^SRR[0-9]+_GSM[0-9]+_(.*)_Homo_sapiens_RNA-Seq_1\\.fastq\\.gz$", "\\1", basename(read1))]
+samples[, patient := sub("^(PD1-[0-9]{3})-.*$", "\\1", title)]
+stopifnot(all(grepl("^PD1-[0-9]{3}$", samples$patient)), !anyDuplicated(samples$sample))
+
+metadata <- merge(
+  metadata,
+  samples[, .(geo_accession_exp = sample, title, patient)],
+  by = "geo_accession_exp",
+  all.x = TRUE
+)
+```
+
+## Add response status
+
+Best response and sex for all 10 patients come from Table 1 of He et al. 2021. PD1-019 (SD for
+82 days) was counted as a non-responder in the paper. PD1-019 and PD1-032 have no RNA-seq in SRA.
+This agrees with the GSM-to-patient list in `01_analysis.qmd` (R = GSM5512449, GSM5512452,
+GSM5512455, GSM5512458).
+
+```{r}
+clinical <- data.table(
+  patient = c(
+    "PD1-001", "PD1-003", "PD1-019", "PD1-020", "PD1-027",
+    "PD1-004", "PD1-005", "PD1-011", "PD1-017", "PD1-032"
+  ),
+  best_response = c("PD", "PD", "SD", "PD", "PD", "PR", "CR", "PR", "PR", "PR"),
+  sex = c("F", "F", "F", "M", "F", "F", "M", "M", "M", "M")
+)
+clinical[,
+  response := fcase(
+    best_response %chin% c("CR", "PR"), "R",
+    best_response %chin% c("SD", "PD"), "NR",
+    default = NA
+  )
+]
+
+metadata <- merge(metadata, clinical, by = "patient", all.x = TRUE)
+```
+
+Collapse and align metadata to assays.
+
+```{r}
+setDF(metadata, rownames = metadata$geo_accession_exp)
+stopifnot(setequal(rownames(metadata), colnames(se)))
+metadata <- metadata[colnames(se), ]
+stopifnot(
+  identical(rownames(metadata), colnames(se)),
+  !anyNA(metadata$patient),
+  !anyNA(metadata$response),
+  !anyNA(metadata$sex),
+  identical(
+    sort(metadata$geo_accession_exp[metadata$response == "R"]),
+    c("GSM5512449", "GSM5512452", "GSM5512455", "GSM5512458")
+  )
+)
+
+colData(se) <- cbind(colData(se), metadata)
+se$group <- factor(se$response, levels = c("NR", "R"))
+se$sex <- factor(se$sex, levels = c("F", "M"))
+stopifnot(ncol(se) == 8, all(table(se$group) == 4))
+```
+
+## Remove any TEs within exons
+
+```{r}
+# Select hash IDs in exons to drop
+drop_te <- subset(
+  rowData(se),
+  !is.na(Hash) & (hasUnstrandedExonic == TRUE | hasUnstranded3UTR == TRUE | hasUnstranded5UTR == TRUE),
+  select = "Hash",
+  drop = TRUE
+)
+
+se <- se[!rownames(se) %chin% drop_te, ]
+```
+
+## Aggregate to genes and TE subfamilies
+
+Gene rows are Ensembl gene IDs and TE rows are `Subfamily:Family:Class`.
+
+```{r}
+agg <- aggregateCounts(
+  se,
+  species = "Hs",
+  te_level = "subfamily",
+  counts_from_abundance = "no",
+  cache = cache_dir
+)
+rowData(agg)$feature_type <- ifelse(grepl("^ENSG", rownames(agg)), "gene", "TE")
+stopifnot(identical(colnames(agg), colnames(se)))
+```
+
+## `limma-voom` pipeline
+
+### Create DGEList
+
+`DGEListFromTximeta()` divides the counts by `rowData(agg)$Overdispersion` and sets
+`y$offset.prior` from the length assay. The aggregated overdispersion was estimated from all
+loci, so after the exonic TE filter it is an approximation.
+
+`DGEListFromTximeta()` does not carry over colData by itself, so the sample metadata is passed in
+explicitly. `group` is dropped from it because it is passed separately.
+
+```{r}
+sample_info <- as.data.frame(colData(agg))
+sample_info$group <- NULL
+
+y <- DGEListFromTximeta(agg, samples = sample_info, group = agg$group, divide = TRUE)
+stopifnot(
+  identical(rownames(y$samples), colnames(se)),
+  identical(levels(y$samples$group), c("NR", "R")),
+  !anyNA(y$samples$group),
+  !anyNA(y$samples$sex)
+)
+```
+
+### Filter for expression
+
+```{r}
+keep <- filterByExpr(y, group = y$samples$group)
+y <- y[keep, , keep.lib.sizes = FALSE]
+```
+
+### Compute TMM scaling factors
+
+```{r}
+y <- normLibSizes(y)
+lcpm <- cpm(y, log = TRUE)
+```
+
+### QC
+
+Library sizes. PD1-001 (GSM5512434) has the lowest depth in the run table (~18M read pairs),
+which is not a reason to exclude it.
+
+```{r}
+png(here(figures, "library-sizes.png"), width = 7, height = 5, units = "in", res = 300)
+par(mar = c(8, 5, 3, 1))
+barplot(
+  y$samples$lib.size / 1e6,
+  names.arg = paste(rownames(y$samples), y$samples$patient),
+  col = palette()[as.integer(y$samples$group)],
+  las = 2,
+  ylab = "Library size (millions)",
+  main = "Library Sizes"
+)
+legend("topright", legend = levels(y$samples$group), fill = palette()[seq_along(levels(y$samples$group))])
+dev.off()
+```
+
+Show the MDS plot of the normalized counts.
+
+```{r}
+png(here(figures, "mds.png"), width = 12, height = 5, units = "in", res = 300)
+par(mfrow = c(1, 2))
+plotMDS(y, col = as.integer(y$samples$group), pch = 19, main = "By Response")
+legend("top", legend = levels(y$samples$group), col = palette()[seq_along(levels(y$samples$group))], pch = 19)
+
+plotMDS(y, col = as.integer(y$samples$sex), pch = 19, main = "By Sex")
+legend("top", legend = levels(y$samples$sex), col = palette()[seq_along(levels(y$samples$sex))], pch = 19)
+dev.off()
+```
+
+Show QC plots
+
+```{r}
+png(here(figures, "rle-boxplot.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_boxplot2(lcpm, metadata = y$samples, fill_by = "response", rle = TRUE, las = 2)
+dev.off()
+
+png(here(figures, "lib-density.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_density2(lcpm, metadata = y$samples, col_by = "response")
+dev.off()
+```
+
+### Perform DE testing
+
+One pre-treatment sample per patient and a single sequencing batch, so there is no blocking.
+
+```{r}
+design <- model.matrix(~group, data = y$samples)
+stopifnot(limma::is.fullrank(design), identical(rownames(design), colnames(y)))
+
+fit <- voomLmFit(y, design = design, sample.weights = TRUE)
+fit <- limma::eBayes(fit, robust = TRUE)
+
+# Combine all results into a list of data.frames
+results <- list("responder_vs_nonresponder" = limma_to_df(fit, coef = "groupR"))
+```
+
+Sensitivity model adjusting for sex (5 residual df). Not used as the primary result.
+
+```{r}
+design_sex <- model.matrix(~ sex + group, data = y$samples)
+stopifnot(limma::is.fullrank(design_sex), identical(rownames(design_sex), colnames(y)))
+
+fit_sex <- voomLmFit(y, design = design_sex, sample.weights = TRUE)
+fit_sex <- limma::eBayes(fit_sex, robust = TRUE)
+
+sensitivity <- list("responder_vs_nonresponder_sex_adjusted" = limma_to_df(fit_sex, coef = "groupR"))
+```
+
+Show the voom sample weights. Low weights flag samples that the model down-weights.
+
+```{r}
+png(here(figures, "voom-sample-weights.png"), width = 7, height = 5, units = "in", res = 300)
+par(mar = c(8, 5, 3, 1))
+barplot(
+  fit$targets$sample.weight,
+  names.arg = paste(rownames(fit$targets), fit$targets$patient),
+  col = palette()[as.integer(fit$targets$group)],
+  las = 2,
+  ylab = "Sample weight",
+  main = "voom Sample Weights"
+)
+abline(h = 1, lty = 2)
+legend("topright", legend = levels(fit$targets$group), fill = palette()[seq_along(levels(fit$targets$group))])
+dev.off()
+```
+
+Show differential expression plot
+
+```{r}
+contrast_titles <- c("responder_vs_nonresponder" = "Responder vs Non-Responder")
+
+# Genes
+png(here(figures, "differential-expression_gene.png"), width = 6, height = 10, units = "in", res = 300)
+par(mfrow = c(2, length(results)))
+for (nm in names(results)) {
+  plot_volcano2(
+    subset(results[[nm]], feature_type == "gene"),
+    lab = "label",
+    label_sig = TRUE,
+    main = contrast_titles[[nm]]
+  )
+}
+for (nm in names(results)) {
+  plot_md2(
+    subset(results[[nm]], feature_type == "gene"),
+    lab = "label",
+    label_sig = TRUE,
+    main = contrast_titles[[nm]]
+  )
+}
+dev.off()
+
+# TE subfamilies
+png(here(figures, "differential-expression_te-subfamily.png"), width = 6, height = 10, units = "in", res = 300)
+par(mfrow = c(2, length(results)))
+for (nm in names(results)) {
+  plot_volcano2(subset(results[[nm]], feature_type == "TE"), main = contrast_titles[[nm]])
+}
+for (nm in names(results)) {
+  plot_md2(subset(results[[nm]], feature_type == "TE"), main = contrast_titles[[nm]])
+}
+dev.off()
+```
+
+## Save the final SE object for meta-analysis
+
+```{r}
+design_notes <- c(
+  "All 8 RNA-seq samples kept; matches the paper's final 4 R vs 4 NR RNA-seq set (PD1-019 and PD1-032 failed QC and are not in SRA); 18 WES runs excluded.",
+  "Response coded from an explicit patient table (He et al. 2021 Cell Rep Med, Table 1); patient IDs parsed from GEO titles in samples.csv.",
+  "Primary model ~group (NR reference); responder_vs_nonresponder is R minus NR. The paper reports NR vs R, so logFC signs are flipped relative to it.",
+  "Sex imbalanced (NR 3F/1M, R 1F/3M) but not confounded; sex-adjusted sensitivity results (~sex + group, 5 residual df) stored in metadata$sensitivity. Sex-chromosome genes may appear in the primary results.",
+  "PD-L1 IHC imbalanced (NR low, R high); not adjusted for because it is likely on the causal path.",
+  "FFPE tumour, one sample per patient; pre-treatment/archival status inferred, not stated in the paper.",
+  "Aggregated overdispersion was estimated from all TE loci, so after the exonic/UTR TE filter it is an approximation."
+)
+
+processed <- SummarizedExperiment(
+  assays = list(counts = y$counts, logcounts = lcpm),
+  colData = y$samples,
+  rowData = y$genes,
+  metadata = list(
+    results = results,
+    fit = fit,
+    design = design,
+    sensitivity = list(results = sensitivity, fit = fit_sex, design = design_sex),
+    design_notes = design_notes
+  )
+)
+
+saveRDS(processed, here(rdsfiles, "processed-se.rds"))
+```

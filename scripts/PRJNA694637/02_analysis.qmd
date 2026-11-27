@@ -1,0 +1,468 @@
+---
+title: PRJNA694637 Gene / TE Subfamily Analysis
+format: html
+author: Gennaro Calendo
+---
+
+Aggregate transcript and TE locus counts to genes and TE subfamilies and test for differential
+expression between responders and non-responders within each timepoint
+
+## Design notes
+
+PRJNA694637 (GSE165252) is the PERFECT trial: neoadjuvant chemoradiotherapy (CROSS) plus
+atezolizumab for resectable esophageal adenocarcinoma ([van den Ende et al. 2021, Clin Cancer
+Res](https://doi.org/10.1158/1078-0432.CCR-20-4443)). Tumours were biopsied at baseline, on
+treatment and at resection. Response is pathological and comes from the GEO `response` field
+as given; the exact TRG cutoff could not be checked against the full text.
+
+What changed compared with `01_analysis.qmd`, and why:
+
+ - 01 pooled baseline, on-treatment and resection samples in one responder vs non-responder
+   test and ignored that most patients contribute more than one sample. The paper reports
+   timepoint-specific results (baseline IFNg signature higher in responders, on-treatment
+   non-responder subgroups). Here patient and timepoint are parsed from the GEO sample title
+   (embedded in the fastq file names in `samples.csv`) and one cell-means model
+   `~0 + group` (group = timepoint x response) is fit with `voomLmFit()` using
+   `block = patient`. Responder vs non-responder contrasts are between patients; on-treatment
+   vs baseline contrasts are within patients
+ - Resection samples are dropped. Resection is the same thing as `source_name` "resection tumor
+   biopsy" (a different tissue source), and only 1 responder resection remains after filtering
+ - Response is a patient-level outcome. Patient 3's resection (GSM5033950) has no response in
+   GEO while the patient's other samples are non-responder, so response is filled per patient.
+   Patients 24, 29 and 44 have no response for any sample and are dropped
+ - GSM5033975 (SRR13521240, patient 21 baseline, responder) was missing from `se.rds` because
+   its fastq has no `_1` suffix and `samples.csv` skipped it. It is not a different library
+   batch (read 1 is 51 bp like every other run). The code below works whether or not it is
+   present
+ - The 10 outliers hard-coded in 01 sit behind `drop_outliers` (default `FALSE`, keep all). 7 of
+   the 10 are on-treatment samples. Voom sample weights down-weight poor samples instead
+ - All runs are labelled PAIRED in SRA but only a 51 bp read 1 exists (the 58 bp AvgSpotLen
+   includes a 7 bp technical read). Single-end processing is correct
+ - GSM5033982 (patient 25 baseline, responder) has the lowest depth (1 run, 2.54 Gb). Check it
+   in the library size and RLE plots
+
+## Set up
+
+```{r}
+suppressPackageStartupMessages(library(coriell))
+suppressPackageStartupMessages(library(here))
+suppressPackageStartupMessages(library(data.table))
+suppressPackageStartupMessages(library(ggplot2))
+suppressPackageStartupMessages(library(patchwork))
+suppressPackageStartupMessages(library(SummarizedExperiment))
+suppressPackageStartupMessages(library(edgeR))
+suppressPackageStartupMessages(library(rmskProfiler))
+
+datafiles <- here("results", "PRJNA694637", "data-files", "02")
+figures <- here("results", "PRJNA694637", "figures", "02")
+rdsfiles <- here("results", "PRJNA694637", "rds-files", "02")
+
+invisible(sapply(c(datafiles, figures, rdsfiles), dir.create, showWarnings = F, recursive = T))
+
+cache_dir <- "/mnt/data/references/GRCh38/rmskProfiler/resources"
+
+# Outliers hard-coded in 01 (by RLE boxplots and densities on transcript / locus counts).
+# Default is to keep all samples and let voom sample weights down-weight poor libraries
+drop_outliers <- FALSE
+outliers <- paste0("GSM503", c(3949, 3959, 3991, 4009, 4003, 3979, 3999, 4000, 3971, 4006))
+
+# Convert limma results to the column names used by the 01 (edgeR) results
+limma_to_df <- function(fit, coef) {
+  tt <- limma::topTable(fit, coef = coef, number = Inf, sort.by = "none")
+  tt$feature_id <- rownames(tt)
+  data.table::setnames(
+    tt,
+    c("AveExpr", "P.Value", "adj.P.Val"),
+    c("logCPM", "PValue", "FDR"),
+    skip_absent = TRUE
+  )
+  tt$label <- data.table::fcoalesce(as.character(tt$gene_name), tt$feature_id)
+  tt[, c("feature_id", setdiff(names(tt), "feature_id"))]
+}
+```
+
+## Read in `rmskProfiler` counts
+
+`Ranges` must be kept because `aggregateCounts()` needs it
+
+```{r}
+se <- readRDS(here("data", "PRJNA694637", "03_rmskProfiler", "se.rds"))
+```
+
+## Read in metadata and align with SE
+
+```{r}
+metadata <- fread(here("doc", "PRJNA694637_SraRunTable.csv"))
+metadata <- janitor::clean_names(metadata)
+metadata <- unique(metadata[, .(geo_accession_exp, bio_project, response, treatment, tissue, source_name)])
+stopifnot(!anyDuplicated(metadata$geo_accession_exp))
+```
+
+Patient and timepoint are only available in the GEO sample title, which is embedded in the fastq
+file names, e.g. `SRR13521085_GSM5033944_Patient_tumor_sample_1_on_treatment_Homo_sapiens_RNA-Seq_1.fastq.gz`.
+The pattern also matches the single-end file with no `_1` suffix (GSM5033975).
+
+```{r}
+runs <- fread(here("scripts", "PRJNA694637", "samples.csv"))
+title_re <- "^SRR[0-9]+_(GSM[0-9]+)_Patient_tumor_sample_([0-9]+)_(baseline|on_treatment|resection)_Homo_sapiens_RNA-Seq(_1)?\\.fastq\\.gz$"
+stopifnot(all(grepl(title_re, basename(runs$read1))))
+
+runs[, `:=`(
+  geo_accession_exp = sub(title_re, "\\1", basename(read1)),
+  patient = paste0("P", sub(title_re, "\\2", basename(read1))),
+  timepoint = sub(title_re, "\\3", basename(read1))
+)]
+stopifnot(identical(runs$geo_accession_exp, runs$sample))
+
+titles <- unique(runs[, .(geo_accession_exp, patient, timepoint)])
+stopifnot(!anyDuplicated(titles$geo_accession_exp))
+
+metadata <- merge(metadata, titles, by = "geo_accession_exp", all.x = FALSE)
+```
+
+Response is a patient-level outcome. Fill it within patient (patient 3 resection, GSM5033950, is
+NA in GEO while the patient's other samples are non-responder). Check that response is never in
+conflict within a patient.
+
+```{r}
+stopifnot(all(metadata[!is.na(response), uniqueN(response), by = patient]$V1 == 1))
+metadata[, response := response[!is.na(response)][1], by = patient]
+```
+
+Align with SE object and add as object metadata
+
+```{r}
+setDF(metadata, rownames = metadata$geo_accession_exp)
+stopifnot(all(colnames(se) %in% rownames(metadata)))
+metadata <- metadata[colnames(se), ]
+stopifnot(
+  identical(rownames(metadata), colnames(se)),
+  !anyNA(metadata$patient),
+  !anyNA(metadata$timepoint)
+)
+colData(se) <- cbind(colData(se), metadata)
+```
+
+## Remove any TEs within exons
+
+```{r}
+# Select hash IDs in exons to drop
+drop_te <- subset(
+  rowData(se),
+  !is.na(Hash) &
+    (hasUnstrandedExonic == TRUE | hasUnstranded3UTR == TRUE | hasUnstranded5UTR == TRUE),
+  select = "Hash",
+  drop = TRUE
+)
+
+se <- se[!rownames(se) %chin% drop_te, ]
+```
+
+## Sample filters
+
+Drop samples without response information (patients 24, 29 and 44) and resection samples.
+Resection is a different tissue source and, after filtering, has only 1 responder.
+
+```{r}
+se <- se[, !is.na(se$response)]
+se <- se[, se$timepoint %in% c("baseline", "on_treatment")]
+```
+
+Define groups. Non-responder and baseline are the reference levels.
+
+```{r}
+se$response <- factor(se$response, levels = c("non-responder", "responder"), labels = c("NR", "R"))
+se$timepoint <- factor(se$timepoint, levels = c("baseline", "on_treatment"))
+se$patient <- factor(se$patient)
+se$group <- factor(
+  paste(se$timepoint, se$response, sep = "_"),
+  levels = c("baseline_NR", "baseline_R", "on_treatment_NR", "on_treatment_R")
+)
+
+# 60 samples from the current se.rds; 61 once GSM5033975 is added to samples.csv
+n_expected <- 60 + ("GSM5033975" %in% colnames(se))
+stopifnot(
+  ncol(se) == n_expected,
+  !anyNA(se$group),
+  !anyNA(se$patient),
+  sum(se$group == "baseline_NR") == 20,
+  sum(se$group == "baseline_R") == 11 + ("GSM5033975" %in% colnames(se)),
+  sum(se$group == "on_treatment_NR") == 20,
+  sum(se$group == "on_treatment_R") == 9
+)
+table(se$group)
+```
+
+## Aggregate to genes and TE subfamilies
+
+Gene rows are Ensembl gene IDs and TE rows are "Subfamily:Family:Class"
+
+```{r}
+agg <- aggregateCounts(se, species = "Hs", te_level = "subfamily", cache = cache_dir)
+rowData(agg)$feature_type <- ifelse(grepl("^ENSG", rownames(agg)), "gene", "TE")
+stopifnot(identical(colnames(agg), colnames(se)))
+```
+
+## `limma-voom` pipeline
+
+### Create DGEList
+
+`DGEListFromTximeta()` divides the counts by `rowData(agg)$Overdispersion` and sets
+`y$offset.prior` from the length assay. Note that the aggregated overdispersion was estimated
+from all loci, so after the exonic/UTR TE filter it is an approximation for TE subfamilies.
+`group` is taken from the `group` column of `samples` (passing it separately as well would
+leave a duplicate `group.1` column in `y$samples`).
+
+```{r}
+y <- DGEListFromTximeta(
+  agg,
+  samples = as.data.frame(colData(agg)),
+  divide = TRUE
+)
+stopifnot(
+  isTRUE(y$divided.counts),
+  !is.null(y$offset.prior),
+  identical(colnames(y), colnames(se)),
+  identical(as.character(y$samples$group), as.character(se$group))
+)
+```
+
+### QC on all samples
+
+QC is done on all samples, before the outlier toggle is applied
+
+```{r}
+y_qc <- y[filterByExpr(y, group = y$samples$group), , keep.lib.sizes = FALSE]
+y_qc <- normLibSizes(y_qc)
+lcpm_qc <- cpm(y_qc, log = TRUE)
+y_qc$samples$outlier_01 <- ifelse(colnames(y_qc) %in% outliers, "01 outlier", "kept")
+```
+
+Library sizes. GSM5033982 is expected to be the smallest.
+
+```{r}
+png(here(figures, "library-sizes.png"), width = 12, height = 5, units = "in", res = 300)
+par(mar = c(7, 4, 3, 1))
+barplot(
+  y_qc$samples$lib.size / 1e6,
+  names.arg = colnames(y_qc),
+  col = y_qc$samples$group,
+  las = 2,
+  cex.names = 0.6,
+  ylab = "Library size (millions)",
+  main = "Library Sizes"
+)
+legend("topright", legend = levels(y_qc$samples$group), fill = palette()[seq_along(levels(y_qc$samples$group))])
+dev.off()
+```
+
+Show the MDS plot of the normalized counts by group, and highlight the 01 outliers
+
+```{r}
+png(here(figures, "mds.png"), width = 12, height = 5, units = "in", res = 300)
+par(mfrow = c(1, 2))
+plotMDS(
+  y_qc,
+  col = y_qc$samples$group,
+  pch = 19,
+  main = "By Timepoint and Response"
+)
+legend("topleft", legend = levels(y_qc$samples$group), col = palette()[seq_along(levels(y_qc$samples$group))], pch = 19)
+
+outlier_f <- factor(y_qc$samples$outlier_01)
+plotMDS(
+  y_qc,
+  col = outlier_f,
+  pch = 19,
+  main = "01 Outliers"
+)
+legend("topleft", legend = levels(outlier_f), col = palette()[seq_along(levels(outlier_f))], pch = 19)
+dev.off()
+```
+
+Show QC plots
+
+```{r}
+png(here(figures, "rle-boxplot.png"), width = 18, height = 6, units = "in", res = 300)
+coriell::plot_boxplot2(lcpm_qc, metadata = y_qc$samples, fill_by = "group", rle = TRUE, las = 2)
+dev.off()
+
+png(here(figures, "rle-boxplot_outliers.png"), width = 18, height = 6, units = "in", res = 300)
+coriell::plot_boxplot2(lcpm_qc, metadata = y_qc$samples, fill_by = "outlier_01", rle = TRUE, las = 2)
+dev.off()
+
+png(here(figures, "lib-density.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_density2(lcpm_qc, metadata = y_qc$samples, col_by = "group")
+dev.off()
+```
+
+### Apply outlier toggle
+
+```{r}
+if (drop_outliers) {
+  y <- y[, !colnames(y) %in% outliers]
+}
+
+stopifnot(
+  !anyNA(y$samples$group),
+  all(table(y$samples$group) >= 3)
+)
+table(y$samples$group)
+```
+
+### Filter for expression
+
+```{r}
+keep <- filterByExpr(y, group = y$samples$group)
+y <- y[keep, , keep.lib.sizes = FALSE]
+```
+
+### Compute TMM scaling factors
+
+```{r}
+y <- normLibSizes(y)
+lcpm <- cpm(y, log = TRUE)
+```
+
+### Perform DE testing
+
+Cell-means model on timepoint x response. Patients contribute both baseline and on-treatment
+samples, so the within-patient correlation is estimated with `block = patient`. 24 patients
+have both timepoints when all samples are kept (18 with `drop_outliers <- TRUE`).
+
+```{r}
+design <- model.matrix(~ 0 + group, data = y$samples)
+colnames(design) <- levels(y$samples$group)
+stopifnot(
+  identical(rownames(design), colnames(y)),
+  limma::is.fullrank(design)
+)
+
+contrasts <- makeContrasts(
+  R_vs_NR_baseline = baseline_R - baseline_NR,
+  R_vs_NR_on_treatment = on_treatment_R - on_treatment_NR,
+  on_vs_baseline_R = on_treatment_R - baseline_R,
+  on_vs_baseline_NR = on_treatment_NR - baseline_NR,
+  interaction = (on_treatment_R - baseline_R) - (on_treatment_NR - baseline_NR),
+  levels = design
+)
+
+fit <- voomLmFit(
+  y,
+  design = design,
+  block = y$samples$patient,
+  sample.weights = TRUE
+)
+fit2 <- contrasts.fit(fit, contrasts)
+fit2 <- eBayes(fit2, robust = TRUE)
+
+# Consensus within-patient correlation
+fit$correlation
+
+results <- lapply(
+  setNames(colnames(contrasts), colnames(contrasts)),
+  function(cf) limma_to_df(fit2, coef = cf)
+)
+```
+
+Show the voom sample weights. Low weights complement the outlier toggle.
+
+```{r}
+png(here(figures, "voom-sample-weights.png"), width = 12, height = 5, units = "in", res = 300)
+par(mar = c(7, 4, 3, 1))
+barplot(
+  fit$targets$sample.weight,
+  names.arg = colnames(y),
+  col = y$samples$group,
+  las = 2,
+  cex.names = 0.6,
+  ylab = "Sample weight",
+  main = "voom Sample Weights"
+)
+abline(h = 1, lty = 2)
+legend("topright", legend = levels(y$samples$group), fill = palette()[seq_along(levels(y$samples$group))])
+dev.off()
+```
+
+Show volcano and MD plots of the DE results
+
+```{r}
+plot_titles <- c(
+  "R_vs_NR_baseline" = "R vs NR (Baseline)",
+  "R_vs_NR_on_treatment" = "R vs NR (On-treatment)",
+  "on_vs_baseline_R" = "On-treatment vs Baseline (R)",
+  "on_vs_baseline_NR" = "On-treatment vs Baseline (NR)",
+  "interaction" = "Interaction (R - NR change)"
+)
+n_contrasts <- length(results)
+
+# Genes
+png(here(figures, "differential-expression_gene.png"), width = 5 * n_contrasts, height = 10, units = "in", res = 300)
+par(mfrow = c(2, n_contrasts))
+for (cf in names(results)) {
+  coriell::plot_volcano2(
+    subset(results[[cf]], feature_type == "gene"),
+    lab = "label",
+    label_sig = TRUE,
+    main = plot_titles[[cf]]
+  )
+}
+for (cf in names(results)) {
+  coriell::plot_md2(
+    subset(results[[cf]], feature_type == "gene"),
+    lab = "label",
+    label_sig = TRUE,
+    main = plot_titles[[cf]]
+  )
+}
+dev.off()
+
+# TE subfamilies
+png(here(figures, "differential-expression_te-subfamily.png"), width = 5 * n_contrasts, height = 10, units = "in", res = 300)
+par(mfrow = c(2, n_contrasts))
+for (cf in names(results)) {
+  coriell::plot_volcano2(
+    subset(results[[cf]], feature_type == "TE"),
+    main = plot_titles[[cf]]
+  )
+}
+for (cf in names(results)) {
+  coriell::plot_md2(
+    subset(results[[cf]], feature_type == "TE"),
+    main = plot_titles[[cf]]
+  )
+}
+dev.off()
+```
+
+## Save the final SE object for meta-analysis
+
+```{r}
+design_notes <- c(
+  "Groups are timepoint x response (baseline/on_treatment x NR/R); patient and timepoint parsed from GEO titles in samples.csv fastq names.",
+  "01 pooled all timepoints in one R vs NR test; 02 fits ~0 + group with voomLmFit(block = patient, sample.weights = TRUE). R vs NR contrasts are between patients; on vs baseline contrasts are within patients.",
+  "Resection samples dropped (resection is aliased with source_name 'resection tumor biopsy'; only 1 responder resection).",
+  "Response filled per patient (patient 3 resection GSM5033950 was NA in GEO); patients 24, 29 and 44 have no response and are dropped.",
+  "Response is the GEO 'response' field as given (pathological); the TRG cutoff was not verified against the full text.",
+  "GSM5033975 (SRR13521240, patient 21 baseline, responder) was lost to a samples.csv fastq-naming bug; present here only if se.rds was rebuilt from the regenerated samples.csv.",
+  paste0("drop_outliers = ", drop_outliers, "; 01 outlier list: ", paste(outliers, collapse = ", "), " (7 of 10 are on-treatment)."),
+  "Runs are labelled PAIRED in SRA but only a 51 bp read 1 exists; processed as single-end.",
+  "GSM5033982 (patient 25 baseline, responder) has the lowest sequencing depth (1 run).",
+  "Aggregated overdispersion was estimated from all loci; after the exonic/UTR TE filter it is approximate for TE subfamilies."
+)
+
+processed <- SummarizedExperiment(
+  assays = list(counts = y$counts, logcounts = lcpm),
+  colData = y$samples,
+  rowData = y$genes,
+  metadata = list(
+    results = results,
+    fit = fit2,
+    design = design,
+    contrasts = contrasts,
+    design_notes = design_notes
+  )
+)
+
+saveRDS(processed, here(rdsfiles, "processed-se.rds"))
+```

@@ -1,6 +1,13 @@
 # Salmon with Gibbs sampling and all bias estimation by default
 salmon:
-  index_dir: "/home/gennaro/data/references/GRCh38/rmskProfiler/hg38-resources_v48/rmsk-salmon_index"
+  index_dir: "/mnt/data/references/GRCh38/rmskProfiler/rmsk-salmon_idx"
   lib_type: "A"
   gibbs: 100
   extra_params: "--gcBias --seqBias --posBias --dumpEq"
+
+# rmskProfiler BiocFileCache holding the annotation resources used to build the index.
+# exclude/min_len are left at package defaults, which match the cached build.
+rmskProfiler:
+  cache_dir: "/mnt/data/references/GRCh38/rmskProfiler/resources"
+  species: "Hs"
+  te_level: "subfamily"

@@ -84,7 +84,7 @@ drop_te <- subset(
 se <- se[!rownames(se) %chin% drop_te, ]
 ```
 
-## Drop single duplicated sample
+## Drop the single on-treatment sample (Pt16)
 
 ```{r}
 se <- se[, se$biopsy_time != "on-treatment"]
@@ -131,8 +131,11 @@ dev.off()
 Use limma to regress away the known batch effects.
 
 ```{r}
-design0 <- model.matrix(~response, data = colData(se))
+# Build the design from y$samples: y was reordered by group above, so colData(se) no longer
+# lines up with the columns of lcpm
+design0 <- model.matrix(~response, data = y$samples)
 lcpm <- cpm(y, log = TRUE)
+stopifnot(identical(rownames(design0), colnames(lcpm)))
 lcpm.c <- limma::removeBatchEffect(
   lcpm,
   batch = y$samples$stranded_unstranded_rnaseq,

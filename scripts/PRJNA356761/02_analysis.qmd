@@ -1,0 +1,480 @@
+---
+title: PRJNA356761 Gene / TE Subfamily Analysis
+format: html
+author: Gennaro Calendo
+---
+
+Aggregate `rmskProfiler` counts to genes and TE subfamilies and test for differential expression
+with limma-voom
+
+## Design notes
+
+This script differs from `01_analysis.qmd` in the following ways (see `doc/design-audit.md`):
+
+- **Visits are no longer pooled.** 01 compared response groups using Pre- and On-treatment biopsies
+  together, which counts 40 patients twice and mixes baseline (predictive) signal with on-treatment
+  biology. Riaz et al. (Cell 2017) ran response DE on pre-therapy samples only and analysed the
+  on- vs pre-therapy change within patients. Here a single cell-means model on `visit_response`
+  is fit with `patient` as a blocking factor (`duplicateCorrelation` via `voomLmFit`), and
+  contrasts are made within visit and for the On - Pre change.
+- **Patient and visit are parsed from the GEO titles** embedded in the fastq file names in
+  `samples.csv`. The SRA run table has no patient or visit column.
+- **Patient 3 is removed** (GSM2420323, GSM2420324, both PRCR). The authors excluded this patient
+  as a transcriptome outlier.
+- **The two Pt109 On libraries are collapsed** with `sumTechReps()` (GSM2420319 + GSM2420320, the
+  same biospecimen AE527955). They are not independent biological replicates.
+- **Benefit grouping.** As in the paper, the On - Pre change is summarised for benefit (PRCR + SD)
+  vs no benefit (PD). The baseline contrasts keep SD separate.
+- **Prior-ipilimumab cohort is adjusted for.** The Ipi-naive (Ipi-N) / Ipi-progressed (Ipi-P)
+  cohort is not in GEO. It is taken from the authors' repository (riazn/bms038_analysis:
+  `bms038_clinical_data.csv`, with `SampleTableCorrected.9.19.16.csv` for 7 patients absent from
+  the clinical file) and stored in `doc/PRJNA356761_cohort.csv`. The paper shows Ipi-P tumours
+  are immunologically colder at baseline, and cohort is unevenly split by response (most SD
+  samples are Ipi-P), so `prior_ipi` is added to the model. It is a patient-level covariate, so
+  patient blocking still applies.
+- **Patient 3 exclusion follows the paper's Methods text.** Note that the authors' GitHub code
+  keeps Pt3 and instead drops Pt27/48/52/67 Pre without a stated reason; that 4-sample drop is not
+  copied here.
+- **On-treatment response contrasts are descriptive.** Week-4 biopsies already reflect regression
+  and infiltration, so they are an association, not a prediction.
+
+Caveats that cannot be fixed here:
+
+- 9 of the 109 GEO runs (SRR5088813-SRR5088821 / GSM2420259-GSM2420267) were never downloaded.
+  The local Pre set (n = 44) is therefore **not** the paper's n = 45 Table S4 set.
+- The Instrument field ("Illumina Genome Analyzer") is a placeholder and is not used as a batch.
+
+## Set up
+
+```{r}
+suppressPackageStartupMessages(library(coriell))
+suppressPackageStartupMessages(library(here))
+suppressPackageStartupMessages(library(data.table))
+suppressPackageStartupMessages(library(SummarizedExperiment))
+suppressPackageStartupMessages(library(edgeR))
+suppressPackageStartupMessages(library(rmskProfiler))
+
+datafiles <- here("results", "PRJNA356761", "data-files", "02")
+figures <- here("results", "PRJNA356761", "figures", "02")
+rdsfiles <- here("results", "PRJNA356761", "rds-files", "02")
+
+invisible(sapply(c(datafiles, figures, rdsfiles), dir.create, showWarnings = F, recursive = T))
+
+cache_dir <- "/mnt/data/references/GRCh38/rmskProfiler/resources"
+
+# Convert limma results to a data.frame with edgeR-style column names
+limma_to_df <- function(fit, coef) {
+  tt <- limma::topTable(fit, coef = coef, number = Inf, sort.by = "none")
+  tt$feature_id <- rownames(tt)
+  data.table::setnames(
+    tt,
+    c("AveExpr", "P.Value", "adj.P.Val"),
+    c("logCPM", "PValue", "FDR"),
+    skip_absent = TRUE
+  )
+  tt$label <- data.table::fcoalesce(tt$gene_name, tt$feature_id)
+  tt[, c("feature_id", setdiff(names(tt), "feature_id"))]
+}
+
+design_notes <- c(
+  "01 pooled Pre and On biopsies into one response factor; 02 fits ~0 + visit_response with patient blocking (duplicateCorrelation) and contrasts within visit.",
+  "Patient and visit parsed from GEO titles in samples.csv read1 file names; not present in the SRA run table.",
+  "Response UNK removed (GSM2420273 Pt76_Pre, GSM2420365 Pt16_On).",
+  "Patient 3 removed (GSM2420323, GSM2420324; PRCR), excluded as a transcriptome outlier by Riaz et al. 2017.",
+  "Pt109 On libraries GSM2420319 + GSM2420320 (same specimen AE527955) summed with sumTechReps; column kept as GSM2420319.",
+  "Final n = 95: Pre PD 21 / SD 14 / PRCR 9; On PD 23 / SD 16 / PRCR 12.",
+  "Pre contrasts are the primary (predictive) analysis but are NOT the paper's n = 45 set: 9 GEO runs (SRR5088813-SRR5088821 / GSM2420259-67) were never downloaded.",
+  "On-treatment response contrasts are descriptive associations (week-4 biopsies reflect regression).",
+  "On - Pre change summarised for benefit (PRCR + SD, equal-weight average of the two response groups) vs no benefit (PD), as in the paper.",
+  "Ipi-N / Ipi-P cohort taken from riazn/bms038_analysis (doc/PRJNA356761_cohort.csv) and added to the model as prior_ipi (patient-level covariate).",
+  "Pt3 dropped per the paper's Methods; the authors' GitHub code instead keeps Pt3 and drops Pt27/48/52/67 Pre (not replicated here).",
+  "Instrument field is a placeholder ('Illumina Genome Analyzer'); not used as a batch variable.",
+  "Aggregated overdispersion was estimated from all loci before the exonic/UTR TE filter; DGEListFromTximeta(divide = TRUE) uses it as an approximation."
+)
+```
+
+## Read in `rmskProfiler` counts
+
+Keep the `Ranges` column. `aggregateCounts()` needs it.
+
+```{r}
+se <- readRDS(here("data", "PRJNA356761", "03_rmskProfiler", "se.rds"))
+```
+
+## Read in metadata and align with SE
+
+Not much metadata in this experiment but response is labeled. Patient and visit (Pre / On) are
+only available in the GEO sample titles, which are embedded in the fastq file names.
+
+```{r}
+metadata <- fread(here("doc", "PRJNA356761_SraRunTable.csv"))
+metadata <- janitor::clean_names(metadata)
+
+# Parse patient / visit from the GEO title, e.g. SRR5088822_GSM2420268_Pt82_Pre_AD823914-8_...
+sheet <- fread(here("scripts", "PRJNA356761", "samples.csv"))
+sheet[, title := sub("^SRR[0-9]+_GSM[0-9]+_(.*)_Homo_sapiens.*$", "\\1", basename(read1))]
+sheet[, `:=`(
+  patient = sub("^(Pt[0-9]+)_.*$", "\\1", title),
+  visit = sub("^Pt[0-9]+_(Pre|On)_.*$", "\\1", title)
+)]
+sheet <- unique(sheet[, .(sample, title, patient, visit)])
+stopifnot(!anyDuplicated(sheet$sample), all(sheet$visit %chin% c("Pre", "On")))
+
+metadata <- merge(metadata, sheet, by.x = "geo_accession_exp", by.y = "sample")
+
+# Prior-ipilimumab cohort from the authors' repository (riazn/bms038_analysis)
+cohort <- fread(here("doc", "PRJNA356761_cohort.csv"))
+metadata <- merge(metadata, cohort[, .(patient, prior_ipi)], by = "patient", all.x = TRUE)
+stopifnot(
+  !anyDuplicated(metadata$geo_accession_exp),
+  all(colnames(se) %chin% metadata$geo_accession_exp)
+)
+```
+
+Align with SE object and add as object metadata
+
+```{r}
+setDF(metadata, rownames = metadata$geo_accession_exp)
+metadata <- metadata[colnames(se), ]
+stopifnot(identical(rownames(metadata), colnames(se)))
+colData(se) <- cbind(colData(se), metadata)
+```
+
+## Remove the 'unknown reponse' cases and Patient 3
+
+Patient 3 (GSM2420323 On, GSM2420324 Pre) was removed from the transcriptome analysis by the
+authors as an outlier.
+
+```{r}
+pt3 <- c("GSM2420323", "GSM2420324")
+
+se <- se[, se$response != "UNK" & !colnames(se) %chin% pt3]
+se$response <- factor(se$response, levels = c("PD", "SD", "PRCR"))
+se$visit <- factor(se$visit, levels = c("Pre", "On"))
+se$benefit <- factor(
+  fifelse(se$response == "PD", "NoBenefit", "Benefit"),
+  levels = c("NoBenefit", "Benefit")
+)
+se$patient_visit <- paste(se$patient, se$visit, sep = "_")
+se$prior_ipi <- factor(sub("-", "_", se$prior_ipi), levels = c("Ipi_N", "Ipi_P"))
+
+stopifnot(
+  ncol(se) == 96,
+  !anyNA(se$prior_ipi),
+  !anyNA(se$response),
+  !anyNA(se$visit),
+  !anyNA(se$patient)
+)
+```
+
+## Remove any TEs within exons
+
+```{r}
+# Select hash IDs in exons to drop
+drop_te <- subset(
+  rowData(se),
+  !is.na(Hash) &
+    (hasUnstrandedExonic == TRUE | hasUnstranded3UTR == TRUE | hasUnstranded5UTR == TRUE),
+  select = "Hash",
+  drop = TRUE
+)
+
+se <- se[!rownames(se) %chin% drop_te, ]
+```
+
+## Aggregate to genes and TE subfamilies
+
+```{r}
+agg <- aggregateCounts(
+  se,
+  species = "Hs",
+  te_level = "subfamily",
+  counts_from_abundance = "no",
+  cache = cache_dir
+)
+rowData(agg)$feature_type <- ifelse(grepl("^ENSG", rownames(agg)), "gene", "TE")
+```
+
+## `edgeR` / `limma` pipeline
+
+### Create DGEList and collapse technical replicates
+
+`DGEListFromTximeta()` divides the counts by the aggregated overdispersion and sets
+`offset.prior` from the length assay. The aggregated overdispersion was estimated from all loci,
+so after the exonic/UTR TE filter it is an approximation.
+
+The two Pt109 On libraries come from the same biospecimen. They are summed with `sumTechReps()`,
+and the merged column keeps the first GSM ID (GSM2420319).
+
+```{r}
+# DGEListFromTximeta() does not carry colData by itself, so pass it as `samples`
+y <- DGEListFromTximeta(agg, samples = as.data.frame(colData(agg)), divide = TRUE)
+stopifnot(
+  identical(colnames(y), colnames(se)),
+  identical(as.character(y$samples$patient), as.character(se$patient))
+)
+
+rep_id <- ave(colnames(y), y$samples$patient_visit, FUN = function(x) x[1])
+y <- sumTechReps(y, ID = rep_id)
+
+y$samples$group <- factor(
+  paste(y$samples$visit, y$samples$response, sep = "_"),
+  levels = c("Pre_PD", "Pre_SD", "Pre_PRCR", "On_PD", "On_SD", "On_PRCR")
+)
+y$samples$patient <- factor(y$samples$patient)
+
+stopifnot(
+  ncol(y) == 95,
+  !anyDuplicated(y$samples$patient_visit),
+  !anyNA(y$samples$group),
+  identical(
+    as.vector(table(y$samples$group)),
+    c(21L, 14L, 9L, 23L, 16L, 12L)
+  )
+)
+table(y$samples$visit, y$samples$response)
+```
+
+### Filter for expression
+
+```{r}
+keep <- filterByExpr(y, group = y$samples$group)
+y <- y[keep, , keep.lib.sizes = FALSE]
+```
+
+### Compute TMM scaling factors
+
+```{r}
+y <- normLibSizes(y)
+```
+
+Show library sizes
+
+```{r}
+png(here(figures, "lib-sizes.png"), width = 12, height = 5, units = "in", res = 300)
+par(mar = c(7, 4, 2, 1))
+barplot(
+  y$samples$lib.size / 1e6,
+  names.arg = colnames(y),
+  col = as.integer(y$samples$response),
+  las = 2,
+  cex.names = 0.5,
+  ylab = "Library size (millions)",
+  main = "Library Sizes"
+)
+legend("topright", legend = levels(y$samples$response), fill = palette()[seq_along(levels(y$samples$response))])
+dev.off()
+```
+
+Show the MDS plot of the normalized counts.
+
+```{r}
+png(here(figures, "mds.png"), width = 12, height = 5, units = "in", res = 300)
+par(mfrow = c(1, 2))
+plotMDS(y, col = y$samples$response, pch = 19, main = "By Response")
+legend(
+  "bottomleft",
+  legend = levels(y$samples$response),
+  col = palette()[seq_along(levels(y$samples$response))],
+  pch = 19
+)
+plotMDS(y, col = y$samples$visit, pch = 19, main = "By Visit")
+legend(
+  "bottomleft",
+  legend = levels(y$samples$visit),
+  col = palette()[seq_along(levels(y$samples$visit))],
+  pch = 19
+)
+dev.off()
+```
+
+Show QC plots
+
+```{r}
+lcpm <- cpm(y, log = TRUE)
+
+png(here(figures, "rle-boxplot.png"), width = 12, height = 6, units = "in", res = 300)
+coriell::plot_boxplot2(lcpm, metadata = y$samples, fill_by = "response", rle = TRUE, las = 2)
+dev.off()
+
+png(here(figures, "lib-density.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_density2(lcpm, metadata = y$samples, col_by = "response")
+dev.off()
+```
+
+### Perform DE testing
+
+One cell-means model on visit x response, adjusted for prior-ipilimumab cohort (`prior_ipi`), with
+patient as a blocking factor. The within-patient
+correlation is estimated by `duplicateCorrelation()` inside `voomLmFit()`, so On - Pre contrasts
+use the pairing where it exists. Contrasts:
+
+- Pre (primary, predictive): PRCR - PD, PRCR - SD, SD - PD
+- On (descriptive): PRCR - PD, PRCR - SD, SD - PD
+- Change: On - Pre within benefit (equal-weight average of PRCR and SD), On - Pre within PD, and
+  the difference between the two changes
+
+```{r}
+design <- model.matrix(~ 0 + group + prior_ipi, data = y$samples)
+colnames(design) <- sub("^group", "", colnames(design))
+stopifnot(identical(rownames(design), colnames(y)), limma::is.fullrank(design))
+
+cm <- makeContrasts(
+  pre_prcr_vs_pd = Pre_PRCR - Pre_PD,
+  pre_prcr_vs_sd = Pre_PRCR - Pre_SD,
+  pre_sd_vs_pd = Pre_SD - Pre_PD,
+  on_prcr_vs_pd = On_PRCR - On_PD,
+  on_prcr_vs_sd = On_PRCR - On_SD,
+  on_sd_vs_pd = On_SD - On_PD,
+  on_vs_pre_benefit = (On_PRCR + On_SD) / 2 - (Pre_PRCR + Pre_SD) / 2,
+  on_vs_pre_nobenefit = On_PD - Pre_PD,
+  benefit_vs_nobenefit_change = ((On_PRCR + On_SD) / 2 - (Pre_PRCR + Pre_SD) / 2) -
+    (On_PD - Pre_PD),
+  levels = design
+)
+
+fit <- voomLmFit(
+  y,
+  design = design,
+  block = y$samples$patient,
+  sample.weights = TRUE
+)
+fit$correlation
+
+fit2 <- contrasts.fit(fit, cm)
+fit2 <- limma::eBayes(fit2, robust = TRUE)
+
+# Combine all results into a list of data.frames
+results <- list(
+  "Pre_PRCR_vs_PD" = limma_to_df(fit2, "pre_prcr_vs_pd"),
+  "Pre_PRCR_vs_SD" = limma_to_df(fit2, "pre_prcr_vs_sd"),
+  "Pre_SD_vs_PD" = limma_to_df(fit2, "pre_sd_vs_pd"),
+  "On_PRCR_vs_PD" = limma_to_df(fit2, "on_prcr_vs_pd"),
+  "On_PRCR_vs_SD" = limma_to_df(fit2, "on_prcr_vs_sd"),
+  "On_SD_vs_PD" = limma_to_df(fit2, "on_sd_vs_pd"),
+  "OnVsPre_Benefit" = limma_to_df(fit2, "on_vs_pre_benefit"),
+  "OnVsPre_NoBenefit" = limma_to_df(fit2, "on_vs_pre_nobenefit"),
+  "Benefit_vs_NoBenefit_Change" = limma_to_df(fit2, "benefit_vs_nobenefit_change")
+)
+```
+
+Show the voom sample weights. Low weights flag poor-quality samples.
+
+```{r}
+png(here(figures, "voom-sample-weights.png"), width = 12, height = 5, units = "in", res = 300)
+par(mar = c(7, 4, 2, 1))
+barplot(
+  fit$targets$sample.weight,
+  names.arg = colnames(y),
+  col = as.integer(y$samples$group),
+  las = 2,
+  cex.names = 0.5,
+  ylab = "Sample weight",
+  main = "voom Sample Weights"
+)
+abline(h = 1, lty = 2)
+legend("topright", legend = levels(y$samples$group), fill = palette()[seq_along(levels(y$samples$group))], cex = 0.7)
+dev.off()
+```
+
+Show differential expression plots. One figure per contrast set (Pre, On, change), split by
+feature type.
+
+```{r}
+contrast_sets <- list(
+  pre = c(
+    "Pre_PRCR_vs_PD" = "PRCR vs PD (Pre)",
+    "Pre_PRCR_vs_SD" = "PRCR vs SD (Pre)",
+    "Pre_SD_vs_PD" = "SD vs PD (Pre)"
+  ),
+  on = c(
+    "On_PRCR_vs_PD" = "PRCR vs PD (On)",
+    "On_PRCR_vs_SD" = "PRCR vs SD (On)",
+    "On_SD_vs_PD" = "SD vs PD (On)"
+  ),
+  change = c(
+    "OnVsPre_Benefit" = "On vs Pre (Benefit)",
+    "OnVsPre_NoBenefit" = "On vs Pre (PD)",
+    "Benefit_vs_NoBenefit_Change" = "Benefit vs PD (On - Pre change)"
+  )
+)
+
+feature_sets <- list(
+  gene = list(
+    file = "gene",
+    x_axis_limits = c(-10, 10),
+    y_axis_limits = c(0, 12),
+    label_sig = TRUE,
+    lab = "label"
+  ),
+  TE = list(
+    file = "te-subfamily",
+    x_axis_limits = c(-6, 6),
+    y_axis_limits = c(0, 6),
+    label_sig = FALSE,
+    lab = NULL
+  )
+)
+
+for (set_name in names(contrast_sets)) {
+  titles <- contrast_sets[[set_name]]
+
+  for (ft in names(feature_sets)) {
+    opts <- feature_sets[[ft]]
+    dfs <- lapply(names(titles), function(nm) {
+      df <- results[[nm]]
+      df[df$feature_type == ft, ]
+    })
+
+    png(
+      here(figures, paste0("differential-expression_", set_name, "_", opts$file, ".png")),
+      width = 18,
+      height = 10,
+      units = "in",
+      res = 300
+    )
+    par(mfrow = c(2, length(titles)))
+    for (i in seq_along(titles)) {
+      coriell::plot_volcano2(
+        dfs[[i]],
+        lab = opts$lab,
+        fdr = 0.1,
+        label_sig = opts$label_sig,
+        x_axis_limits = opts$x_axis_limits,
+        y_axis_limits = opts$y_axis_limits,
+        main = titles[[i]]
+      )
+    }
+    for (i in seq_along(titles)) {
+      coriell::plot_md2(
+        dfs[[i]],
+        lab = opts$lab,
+        fdr = 0.1,
+        label_sig = opts$label_sig,
+        y_axis_limits = opts$x_axis_limits,
+        main = titles[[i]]
+      )
+    }
+    dev.off()
+  }
+}
+```
+
+## Save the final SE object for meta-analysis
+
+```{r}
+processed <- SummarizedExperiment(
+  assays = list(counts = y$counts, logcounts = lcpm),
+  colData = y$samples,
+  rowData = y$genes,
+  metadata = list(
+    results = results,
+    fit = fit2,
+    design = design,
+    contrasts = cm,
+    design_notes = design_notes
+  )
+)
+
+saveRDS(processed, here(rdsfiles, "processed-se.rds"))
+```

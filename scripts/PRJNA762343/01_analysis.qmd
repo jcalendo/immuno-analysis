@@ -89,8 +89,9 @@ se <- se[, !colnames(se) %in% outliers]
 ```{r}
 y <- SE2DGEList(se)
 
-# Relapse or censor == 1, make no relapse the test condition
-y$samples$group <- factor(y$samples$rfs_censor, levels=c("1", "0"))
+# rfs_censor == 1 is an RFS event (relapse or death without relapse). Use no event ("0") as the
+# reference so that coef 2 is relapse vs no relapse
+y$samples$group <- factor(y$samples$rfs_censor, levels=c("0", "1"))
 
 keep <- filterByExpr(y)
 y <- y[keep,,keep.lib.sizes=FALSE]
@@ -107,7 +108,7 @@ Show the MDS plot of the normalized counts.
 ```{r}
 png(here(figures, "mds.png"), width=6, height=5, units="in", res=300)
 plotMDS(y, col=y$samples$group, pch=19, main="By RFS Censor")
-legend("topright", legend=c("relapse", "no relapse"), col=palette()[1:2], pch=19)
+legend("topright", legend=c("no relapse", "relapse"), col=palette()[1:2], pch=19)
 dev.off()
 ```
 
@@ -141,18 +142,18 @@ Show differential expression plot
 ```{r}
 # Transcripts
 v1 <- plot_volcano(subset(results[[1]], feature_id %like% "^ENST")) + 
-  labs(title = "Relapse vs No-Replapse")
+  labs(title = "Relapse vs No-Relapse")
 m1 <- plot_md(subset(results[[1]], feature_id %like% "^ENST")) + 
-  labs(title =  "Relapse vs No-Replapse")
+  labs(title =  "Relapse vs No-Relapse")
 
 (v1 | m1)
 ggsave(here(figures, "differential-expression_tx.png"), width=12, height=6)
 
 # TEs
 v1 <- plot_volcano(subset(results[[1]], !feature_id %like% "^ENST")) + 
-  labs(title = "Relapse vs No-Replapse")
+  labs(title = "Relapse vs No-Relapse")
 m1 <- plot_md(subset(results[[1]], !feature_id %like% "^ENST")) + 
-  labs(title = "Relapse vs No-Replapse")
+  labs(title = "Relapse vs No-Relapse")
 
 (v1 | m1)
 ggsave(here(figures, "differential-expression_te.png"), width=12, height=6)

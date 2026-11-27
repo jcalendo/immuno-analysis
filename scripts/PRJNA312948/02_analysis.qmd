@@ -1,0 +1,496 @@
+---
+title: PRJNA312948 Analysis (genes and TE subfamilies)
+format: html
+author: Gennaro Calendo
+---
+
+Aggregate `rmskProfiler` counts to genes and TE subfamilies and test for differential expression
+by anti-PD-1 response with limma-voom.
+
+## Design notes
+
+This analysis follows `01_analysis.qmd` but differs from it in a few ways:
+
+ - Counts are aggregated to the gene / TE-subfamily level with `rmskProfiler::aggregateCounts()`
+   **after** removing TE loci that overlap exons/UTRs (same filter as 01).
+ - The early on-treatment sample (Pt16, GSM2069836) is dropped, as in 01, so the comparison is
+   strictly pre-treatment. The 01 header called this a "duplicated sample", which it is not. Hugo
+   et al. 2016 (Cell, PMID 26997480) kept Pt16 among their 13 non-responders.
+ - Pt27 contributed two pre-treatment biopsies (GSM2069842, GSM2069843), both CR. Hugo et al. kept
+   both deliberately. Here only GSM2069842 (the deeper library) is kept so that each patient is
+   counted once. This is an analysis choice, not a metadata fix. Final groups: PD 12, PR 10, CR 4.
+ - The design is `~0 + group + batch` (batch = stranded vs unstranded protocol), tested with
+   `voomLmFit()` (sample weights on) and `eBayes(robust = TRUE)` instead of edgeR QL. Contrasts are
+   PR vs PD and CR vs PD. A separate two-level fit, responders (CR + PR) vs non-responders (PD),
+   matches the paper's pooled grouping.
+ - The design used for `removeBatchEffect()` is built from `y$samples`. In 01 it was built from
+   `colData(se)`, which did not line up with the reordered columns of `lcpm`, so the 01 saved
+   logcounts are incorrect.
+ - The stranded batch is partly confounded with study site (all VIC samples are stranded) and with
+   CR (only one stranded CR patient remains). `study_site` is not modelled. Prior MAPKi treatment
+   is unbalanced (PD 5/12, PR 6/10, CR 0/4) and a possible mediator of response, so it is shown on
+   the MDS plots but not modelled.
+ - GEO lists Pembrolizumab for every sample, but the paper says patients got pembrolizumab or
+   nivolumab. The `treatment` column is not used.
+
+## Set up
+
+```{r}
+suppressPackageStartupMessages(library(coriell))
+suppressPackageStartupMessages(library(here))
+suppressPackageStartupMessages(library(data.table))
+suppressPackageStartupMessages(library(SummarizedExperiment))
+suppressPackageStartupMessages(library(edgeR))
+suppressPackageStartupMessages(library(rmskProfiler))
+
+datafiles <- here("results", "PRJNA312948", "data-files", "02")
+figures <- here("results", "PRJNA312948", "figures", "02")
+rdsfiles <- here("results", "PRJNA312948", "rds-files", "02")
+
+invisible(sapply(c(datafiles, figures, rdsfiles), dir.create, showWarnings = F, recursive = T))
+
+cache_dir <- "/mnt/data/references/GRCh38/rmskProfiler/resources"
+
+# Convert limma results to a data.frame with column names matching the 01 results
+limma_to_df <- function(fit, coef) {
+  tt <- limma::topTable(fit, coef = coef, number = Inf, sort.by = "none")
+  tt$feature_id <- rownames(tt)
+  data.table::setnames(
+    tt,
+    c("AveExpr", "P.Value", "adj.P.Val"),
+    c("logCPM", "PValue", "FDR"),
+    skip_absent = TRUE
+  )
+  tt$label <- data.table::fcoalesce(as.character(tt$gene_name), tt$feature_id)
+  tt[, c("feature_id", setdiff(names(tt), "feature_id"))]
+}
+```
+
+## Read in `rmskProfiler` counts
+
+Keep the `Ranges` column. `aggregateCounts()` needs it.
+
+```{r}
+se <- readRDS(here("data", "PRJNA312948", "03_rmskProfiler", "se.rds"))
+```
+
+## Read in metadata and align with SE
+
+```{r}
+metadata <- fread(here("doc", "PRJNA312948_SraRunTable.csv"))
+metadata <- janitor::clean_names(metadata)
+```
+
+Clean the remaining metadata columns. "stranded_unstranded_rnaseq" will be treated as a batch
+effect. Recode response status based on
+[RECIST](https://en.wikipedia.org/wiki/Response_evaluation_criteria_in_solid_tumors) codes:
+
+ - Complete response (CR): Disappearance of all target lesions
+ - Partial response (PR): At least a 30% decrease in the sum of the LD of target lesions, taking as reference the baseline sum LD
+ - Stable disease (SD): Neither sufficient shrinkage to qualify for PR nor sufficient increase to qualify for PD taking as reference the smallest sum LD since the treatment started
+ - Progressive disease (PD): At least a 20% increase in the sum of the LD of target lesions, taking as reference the smallest sum LD recorded since the treatment started or the appearance of one or more new lesions
+
+There are no SD samples in this data set. Responders (R) are CR + PR, non-responders (NR) are PD,
+as in the paper.
+
+```{r}
+metadata[,
+  response := fcase(
+    anti_pd_1_response == "Complete Response"        , "CR" ,
+    anti_pd_1_response == "Partial Response"         , "PR" ,
+    anti_pd_1_response == "Progressive Disease"      , "PD" ,
+    tolower(anti_pd_1_response) == "stable disease"  , "SD" ,
+    default = NA_character_
+  )
+]
+metadata[, batch := factor(stranded_unstranded_rnaseq, levels = c("unstranded", "stranded"))]
+```
+
+Align with SE object and add as object metadata
+
+```{r}
+setDF(metadata, rownames = metadata$geo_accession_exp)
+stopifnot(all(colnames(se) %in% rownames(metadata)))
+metadata <- metadata[colnames(se), ]
+
+stopifnot(
+  identical(rownames(metadata), colnames(se)),
+  !anyNA(metadata$response),
+  !anyNA(metadata$batch),
+  !anyNA(metadata$biopsy_time)
+)
+
+colData(se) <- cbind(colData(se), metadata)
+```
+
+## Remove any TEs within exons
+
+```{r}
+# Select hash IDs in exons to drop
+drop_te <- subset(
+  rowData(se),
+  !is.na(Hash) &
+    (hasUnstrandedExonic == TRUE | hasUnstranded3UTR == TRUE | hasUnstranded5UTR == TRUE),
+  select = "Hash",
+  drop = TRUE
+)
+
+se <- se[!rownames(se) %chin% drop_te, ]
+```
+
+## Sample filters
+
+Drop the early on-treatment sample (Pt16, GSM2069836) and the second Pt27 biopsy (GSM2069843) so
+that the analysis is pre-treatment only with one sample per patient.
+
+```{r}
+se <- se[, se$biopsy_time == "pre-treatment"]
+se <- se[, colnames(se) != "GSM2069843"]
+
+stopifnot(
+  ncol(se) == 26,
+  !anyDuplicated(se$patient_id),
+  !"GSM2069836" %in% colnames(se),
+  "GSM2069842" %in% colnames(se)
+)
+table(se$response, se$batch)
+```
+
+## Aggregate to genes and TE subfamilies
+
+```{r}
+agg <- aggregateCounts(
+  se,
+  species = "Hs",
+  te_level = "subfamily",
+  counts_from_abundance = "no",
+  cache = cache_dir
+)
+rowData(agg)$feature_type <- ifelse(grepl("^ENSG", rownames(agg)), "gene", "TE")
+
+rm(se)
+invisible(gc())
+```
+
+## limma-voom pipeline
+
+### Create DGEList
+
+`DGEListFromTximeta(divide = TRUE)` divides the counts by the aggregated overdispersion and sets
+`offset.prior` from the length assay. Note that the aggregated overdispersion was estimated by
+`rmskProfiler` from all loci, so after the exonic/UTR TE filter it is an approximation.
+
+```{r}
+stopifnot("Overdispersion" %in% colnames(rowData(agg)))
+
+y <- DGEListFromTximeta(agg, samples = as.data.frame(colData(agg)), divide = TRUE)
+
+stopifnot(
+  identical(colnames(y), colnames(agg)),
+  identical(rownames(y$samples), colnames(y)),
+  !is.null(y$offset.prior)
+)
+```
+
+### Filter for expression
+
+```{r}
+y$samples$group <- factor(y$samples$response, levels = c("PD", "PR", "CR"))
+y$samples$batch <- droplevels(factor(y$samples$batch, levels = c("unstranded", "stranded")))
+y$samples$responder <- factor(
+  ifelse(y$samples$group == "PD", "NR", "R"),
+  levels = c("NR", "R")
+)
+
+stopifnot(
+  !anyNA(y$samples$group),
+  !anyNA(y$samples$batch),
+  identical(as.vector(table(y$samples$group)), c(12L, 10L, 4L))
+)
+
+keep <- filterByExpr(y, group = y$samples$group)
+y <- y[keep, , keep.lib.sizes = FALSE]
+
+# Reorder by group for better visualization
+y <- y[, order(y$samples$group)]
+```
+
+### Compute TMM scaling factors
+
+```{r}
+y <- normLibSizes(y)
+```
+
+### QC
+
+Library sizes
+
+```{r}
+png(here(figures, "library-sizes.png"), width = 9, height = 5, units = "in", res = 300)
+par(mar = c(7, 4, 3, 1))
+barplot(
+  y$samples$lib.size / 1e6,
+  names.arg = colnames(y),
+  col = as.integer(y$samples$group),
+  las = 2,
+  ylab = "Library size (millions)",
+  main = "Library Sizes"
+)
+legend("topright", legend = levels(y$samples$group), fill = palette()[seq_along(levels(y$samples$group))])
+dev.off()
+```
+
+Show the MDS plot of the normalized counts. There is a batch effect by the stranded vs unstranded
+protocols.
+
+```{r}
+png(here(figures, "mds.png"), width = 6, height = 5, units = "in", res = 300)
+plotMDS(
+  y,
+  col = y$samples$batch,
+  pch = 19,
+  main = "By Batch",
+  gene.selection = "common",
+  top = 1e3
+)
+legend(
+  "topright",
+  legend = levels(y$samples$batch),
+  col = palette()[seq_along(levels(y$samples$batch))],
+  pch = 19
+)
+dev.off()
+```
+
+Use limma to regress away the known batch effects. The design is built from `y$samples` so that
+its rows line up with the columns of `lcpm`.
+
+```{r}
+design0 <- model.matrix(~group, data = y$samples)
+lcpm <- cpm(y, log = TRUE)
+stopifnot(identical(rownames(design0), colnames(lcpm)))
+
+lcpm.c <- limma::removeBatchEffect(lcpm, batch = y$samples$batch, design = design0)
+```
+
+Show MDS plot on the corrected logCPMs
+
+```{r}
+png(here(figures, "mds2.png"), width = 6, height = 5, units = "in", res = 300)
+plotMDS(
+  lcpm.c,
+  col = y$samples$batch,
+  pch = 19,
+  main = "By Batch (Corrected)",
+  gene.selection = "common"
+)
+legend(
+  "topright",
+  legend = levels(y$samples$batch),
+  col = palette()[seq_along(levels(y$samples$batch))],
+  pch = 19
+)
+dev.off()
+```
+
+Do the other variables contribute to the variation?
+
+```{r}
+mds_vars <- c(
+  "Sex" = "gender",
+  "Vital Status" = "vital_status",
+  "Disease Status" = "disease_status",
+  "Response" = "group",
+  "Prior MAPKi" = "previous_mapki",
+  "Study Site" = "study_site"
+)
+
+png(here(figures, "mds-covariates.png"), width = 12, height = 8, units = "in", res = 300)
+par(mfrow = c(2, 3))
+for (i in seq_along(mds_vars)) {
+  f <- factor(y$samples[[mds_vars[i]]])
+  plotMDS(
+    lcpm.c,
+    col = f,
+    pch = 19,
+    main = paste("By", names(mds_vars)[i]),
+    gene.selection = "common"
+  )
+  legend("topright", legend = levels(f), col = palette()[seq_along(levels(f))], pch = 19)
+}
+dev.off()
+```
+
+Show QC plots
+
+```{r}
+png(here(figures, "rle-boxplot.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_boxplot2(lcpm.c, metadata = y$samples, fill_by = "response", rle = TRUE, las = 2)
+dev.off()
+
+png(here(figures, "lib-density.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_density2(lcpm.c, metadata = y$samples, col_by = "response")
+dev.off()
+```
+
+### Perform DE testing
+
+Cell-means model with response group and batch. PD is the reference for both contrasts.
+
+```{r}
+design <- model.matrix(~ 0 + group + batch, data = y$samples)
+colnames(design) <- sub("^group", "", colnames(design))
+stopifnot(
+  identical(rownames(design), colnames(y)),
+  limma::is.fullrank(design)
+)
+
+fit <- voomLmFit(y, design = design, sample.weights = TRUE)
+
+contrasts <- limma::makeContrasts(
+  PR_vs_PD = PR - PD,
+  CR_vs_PD = CR - PD,
+  levels = design
+)
+fit2 <- limma::contrasts.fit(fit, contrasts)
+fit2 <- limma::eBayes(fit2, robust = TRUE)
+```
+
+Separate two-level fit of responders (CR + PR) vs non-responders (PD). This matches the paper's
+pooled grouping, which weights PR and CR by their sample counts.
+
+```{r}
+design_r <- model.matrix(~ 0 + responder + batch, data = y$samples)
+colnames(design_r) <- sub("^responder", "", colnames(design_r))
+stopifnot(
+  identical(rownames(design_r), colnames(y)),
+  limma::is.fullrank(design_r)
+)
+
+fit_r <- voomLmFit(y, design = design_r, sample.weights = TRUE)
+
+contrasts_r <- limma::makeContrasts(R_vs_NR = R - NR, levels = design_r)
+fit_r2 <- limma::contrasts.fit(fit_r, contrasts_r)
+fit_r2 <- limma::eBayes(fit_r2, robust = TRUE)
+
+results <- list(
+  "PR_vs_PD" = limma_to_df(fit2, coef = "PR_vs_PD"),
+  "CR_vs_PD" = limma_to_df(fit2, coef = "CR_vs_PD"),
+  "R_vs_NR" = limma_to_df(fit_r2, coef = "R_vs_NR")
+)
+
+lapply(results, \(x) table(x$feature_type, x$FDR < 0.1))
+```
+
+Show the voom sample weights. Low weights flag samples that are less consistent with the rest.
+
+```{r}
+png(here(figures, "voom-sample-weights.png"), width = 12, height = 5, units = "in", res = 300)
+par(mfrow = c(1, 2), mar = c(7, 4, 3, 1))
+barplot(
+  fit$targets$sample.weight,
+  names.arg = colnames(y),
+  col = as.integer(y$samples$group),
+  las = 2,
+  ylab = "Sample weight",
+  main = "~0 + group + batch"
+)
+abline(h = 1, lty = 2)
+legend("topright", legend = levels(y$samples$group), fill = palette()[seq_along(levels(y$samples$group))])
+barplot(
+  fit_r$targets$sample.weight,
+  names.arg = colnames(y),
+  col = as.integer(y$samples$responder),
+  las = 2,
+  ylab = "Sample weight",
+  main = "~0 + responder + batch"
+)
+abline(h = 1, lty = 2)
+legend("topright", legend = levels(y$samples$responder), fill = palette()[seq_along(levels(y$samples$responder))])
+dev.off()
+```
+
+Show volcano and MD plots of the DE results
+
+```{r}
+titles <- c("PR_vs_PD" = "PR vs PD", "CR_vs_PD" = "CR vs PD", "R_vs_NR" = "R vs NR")
+
+# Genes
+png(here(figures, "differential-expression_gene.png"), width = 18, height = 10, units = "in", res = 300)
+par(mfrow = c(2, length(results)))
+for (nm in names(results)) {
+  coriell::plot_volcano2(
+    subset(results[[nm]], feature_type == "gene"),
+    lab = "label",
+    label_sig = TRUE,
+    fdr = 0.1,
+    x_axis_limits = c(-10, 10),
+    y_axis_limits = c(0, 4),
+    main = titles[nm]
+  )
+}
+for (nm in names(results)) {
+  coriell::plot_md2(
+    subset(results[[nm]], feature_type == "gene"),
+    lab = "label",
+    label_sig = TRUE,
+    fdr = 0.1,
+    y_axis_limits = c(-10, 10),
+    main = titles[nm]
+  )
+}
+dev.off()
+
+# TE subfamilies
+png(here(figures, "differential-expression_te-subfamily.png"), width = 18, height = 10, units = "in", res = 300)
+par(mfrow = c(2, length(results)))
+for (nm in names(results)) {
+  coriell::plot_volcano2(
+    subset(results[[nm]], feature_type == "TE"),
+    fdr = 0.1,
+    x_axis_limits = c(-10, 10),
+    y_axis_limits = c(0, 3),
+    main = titles[nm]
+  )
+}
+for (nm in names(results)) {
+  coriell::plot_md2(
+    subset(results[[nm]], feature_type == "TE"),
+    fdr = 0.1,
+    y_axis_limits = c(-10, 10),
+    main = titles[nm]
+  )
+}
+dev.off()
+```
+
+## Save the final SE object for meta-analysis
+
+```{r}
+design_notes <- c(
+  "Gene / TE-subfamily counts from rmskProfiler::aggregateCounts() after removing exonic/UTR TE loci; aggregated overdispersion (estimated from all loci) is an approximation after this filter.",
+  "Pre-treatment only: dropped early on-treatment Pt16 (GSM2069836, PD); Hugo et al. 2016 kept it among 13 non-responders.",
+  "Pt27 had two pre-treatment CR biopsies; kept GSM2069842 only (dropped GSM2069843). The paper kept both; this is an analysis choice.",
+  "Final groups: PD 12, PR 10, CR 4 (26 samples, one per patient).",
+  "Model: voomLmFit(~0 + group + batch, sample.weights = TRUE) + eBayes(robust = TRUE); contrasts PR - PD, CR - PD. R_vs_NR from a separate ~0 + responder + batch fit (CR + PR vs PD, pooled as in the paper).",
+  "Batch (stranded vs unstranded) is partly confounded with study site (all VIC samples stranded) and CR (one stranded CR patient); study_site not modelled. CR_vs_PD rests on 4 patients.",
+  "Prior MAPKi is unbalanced (PD 5/12, PR 6/10, CR 0/4) and a possible mediator of response; not modelled.",
+  "logcounts are log-CPM with the batch effect removed (removeBatchEffect, design built from y$samples). The 01 logcounts used a misaligned design and should not be used.",
+  "GEO lists Pembrolizumab for all samples; the paper says pembrolizumab or nivolumab. Treatment column not used."
+)
+
+processed <- SummarizedExperiment(
+  assays = list(counts = y$counts, logcounts = lcpm.c),
+  colData = y$samples,
+  rowData = y$genes,
+  metadata = list(
+    results = results,
+    fit = list(group = fit2, responder = fit_r2),
+    design = list(group = design, responder = design_r),
+    contrasts = list(group = contrasts, responder = contrasts_r),
+    design_notes = design_notes
+  )
+)
+
+saveRDS(processed, here(rdsfiles, "processed-se.rds"))
+```

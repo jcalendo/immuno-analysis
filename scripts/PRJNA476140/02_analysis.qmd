@@ -1,0 +1,448 @@
+---
+title: PRJNA476140 Gene and TE Subfamily Analysis
+format: html
+author: Gennaro Calendo
+---
+
+Aggregate counts to genes and TE subfamilies and test for differential expression
+
+## Design notes
+
+These are the changes from `01_analysis.qmd`, based on the design audit of this project:
+
+ - Only the anti-PD-1 subset is analysed, as in 01. MGH Patient 148 (one sample) and MGH Patient
+   62 are dropped. Patient 62 is dropped because they received anti-PD-1+anti-CTLA-4 (likely
+   induction followed by anti-PD-1 maintenance), not because the samples are mislabeled.
+ - All 25 retained samples (patients 208 [5], 39 [10] and 42 [10]) are non-responders. Only 3 R samples exist in
+   the whole deposit (patient 148 and the combination patient 422), so **no responder contrast is
+   possible**. The 01 result name `pd1_response` was misleading. Here the results are called
+   `pd1_on_vs_pre` and `pd1_time`: a treatment/time effect within non-responders.
+ - Sequencing batch is now modelled. Batch 1 is NextSeq 500 (~130 bp reads) and batches 3/4 are
+   HiSeq 2000 (152 bp reads). Batch varies within patient and timepoint, so it is estimable.
+ - The primary test is now the paired on- vs pre-treatment contrast
+   (`~ patient_id + batch + trt_time`). Patient is a fixed effect, because there are only 3. The
+   01 spline model, with batch added (`~ patient_id + batch + ns(time_weeks, 3)`), is kept as a secondary F-test. Its
+   knots are pulled toward week 3 by the 6 patient 39 day 21 samples.
+ - DE uses limma-voom (`voomLmFit` with sample weights, robust `eBayes`) on gene and TE subfamily
+   counts from `rmskProfiler::aggregateCounts()`, instead of edgeR QL on transcripts and TE loci.
+ - Caveats: the 25 samples cover only about 8 biopsy events (patient x timepoint). Batch 1 and batch 3 seem to hold the
+   same biopsy events sequenced on two platforms, and patient 39 day 21 has 5 batch-3 libraries.
+   These are kept as separate samples (pseudo-replication), so p-values are anti-conservative and
+   the effective n is 3 patients. The GEO deposit (27 anti-PD-1, 6 anti-CTLA-4, 4 combination
+   samples from 8 patients) matches the 31 anti-PD-1 / 10 anti-CTLA-4 specimens described in
+   Auslander et al. (Nat Med 2018) when the combination samples are counted in both arms.
+ - Patient 208 also has anti-CTLA-4 samples, so their PD-1 "pre" samples may be ICB-exposed. The
+   PD-1 "pre" samples of patient 42 were taken on dabrafenib+trametinib. The patient term absorbs
+   both, and they are noted only.
+
+## Set up
+
+```{r}
+suppressPackageStartupMessages(library(coriell))
+suppressPackageStartupMessages(library(here))
+suppressPackageStartupMessages(library(data.table))
+suppressPackageStartupMessages(library(ggplot2))
+suppressPackageStartupMessages(library(patchwork))
+suppressPackageStartupMessages(library(SummarizedExperiment))
+suppressPackageStartupMessages(library(edgeR))
+suppressPackageStartupMessages(library(rmskProfiler))
+
+datafiles <- here("results", "PRJNA476140", "data-files", "02")
+figures <- here("results", "PRJNA476140", "figures", "02")
+rdsfiles <- here("results", "PRJNA476140", "rds-files", "02")
+
+invisible(sapply(c(datafiles, figures, rdsfiles), dir.create, showWarnings = F, recursive = T))
+
+cache_dir <- "/mnt/data/references/GRCh38/rmskProfiler/resources"
+
+# Convert limma results into a data.frame with column names matching edger_to_df()
+limma_to_df <- function(fit, coef) {
+  tt <- limma::topTable(fit, coef = coef, number = Inf, sort.by = "none")
+  tt$feature_id <- rownames(tt)
+  data.table::setnames(
+    tt,
+    c("AveExpr", "P.Value", "adj.P.Val"),
+    c("logCPM", "PValue", "FDR"),
+    skip_absent = TRUE
+  )
+  tt$label <- data.table::fcoalesce(as.character(tt$gene_name), tt$feature_id)
+  tt[, c("feature_id", setdiff(names(tt), "feature_id"))]
+}
+```
+
+## Read in `rmskProfiler` counts
+
+`Ranges` is kept here because `aggregateCounts()` needs it
+
+```{r}
+se <- readRDS(here("data", "PRJNA476140", "03_rmskProfiler", "se.rds"))
+```
+
+## Read in metadata and align with SE
+
+```{r}
+metadata <- fread(here("doc", "PRJNA476140_SraRunTable.csv"))
+metadata <- janitor::clean_names(metadata)
+```
+
+Align with SE object and add as object metadata
+
+```{r}
+setDF(metadata, rownames = metadata$geo_accession_exp)
+metadata <- metadata[colnames(se), ]
+
+stopifnot(
+  identical(rownames(metadata), colnames(se)),
+  !anyNA(metadata$patient_id),
+  !anyNA(metadata$antibody),
+  !anyNA(metadata$treatment_state),
+  !anyNA(metadata$timepoint),
+  !anyNA(metadata$batch)
+)
+
+colData(se) <- cbind(colData(se), metadata)
+```
+
+## Remove any TEs within exons
+
+```{r}
+# Select hash IDs in exons to drop
+drop_te <- subset(
+  rowData(se),
+  !is.na(Hash) &
+    (hasUnstrandedExonic == TRUE | hasUnstranded3UTR == TRUE | hasUnstranded5UTR == TRUE),
+  select = "Hash",
+  drop = TRUE
+)
+
+se <- se[!rownames(se) %chin% drop_te, ]
+```
+
+## Select the anti-PD-1 samples
+
+MGH Patient 148 has a single sample. MGH Patient 62 received combination therapy (anti-PD-1+anti-CTLA-4
+at day -2 and day 3, then anti-PD-1 alone at day 45), so they are dropped. The anti-CTLA-4 (n = 6,
+0 residual df in 01) and combination subsets are not analysed.
+
+```{r}
+# Exclude single-sample patient and combination-therapy patient
+se <- se[, !se$patient_id %in% c("MGH Patient 148", "MGH Patient 62")]
+
+# Relabel the treatment time variable
+se$trt_time <- factor(ifelse(se$treatment_state %like% "^PRE", "pre", "on"), levels = c("pre", "on"))
+
+# GSM3190478 (patient 42, day 74) is dated one day after the day 73 samples in its GEO title;
+# it is treated as the same biopsy event
+se$timepoint <- ifelse(colnames(se) == "GSM3190478", 73L, se$timepoint)
+
+# Model time as weeks rather than days post
+se$time_weeks <- se$timepoint / 7
+
+# Keep only the anti-PD-1 samples
+se <- se[, se$antibody == "anti-PD-1"]
+se$patient_id <- factor(se$patient_id, levels = c("MGH Patient 208", "MGH Patient 39", "MGH Patient 42"))
+se$batch <- factor(se$batch)
+
+stopifnot(
+  ncol(se) == 25,
+  !anyNA(se$patient_id),
+  !anyNA(se$trt_time),
+  all(se$response == "NR"),
+  identical(levels(se$batch), c("1", "3", "4"))
+)
+
+table(se$patient_id, se$trt_time)
+table(se$batch, se$trt_time)
+```
+
+## Aggregate counts to genes and TE subfamilies
+
+```{r}
+agg <- aggregateCounts(se, species = "Hs", te_level = "subfamily", cache = cache_dir)
+rowData(agg)$feature_type <- ifelse(grepl("^ENSG", rownames(agg)), "gene", "TE")
+
+stopifnot(identical(colnames(agg), colnames(se)))
+table(rowData(agg)$feature_type)
+```
+
+## `edgeR/limma` pipeline
+
+### Create the DGEList
+
+`DGEListFromTximeta()` divides the counts by the aggregated overdispersion and sets
+`offset.prior` from the length assay. The aggregated overdispersion was estimated from all loci,
+so after the exon/UTR TE filter it is only an approximation.
+
+```{r}
+y <- DGEListFromTximeta(
+  agg,
+  samples = as.data.frame(colData(agg)),
+  group = agg$trt_time,
+  divide = TRUE
+)
+
+stopifnot(
+  identical(rownames(y$samples), colnames(se)),
+  identical(y$samples$group, se$trt_time),
+  is.factor(y$samples$patient_id),
+  !is.null(y$offset.prior)
+)
+```
+
+### Filter for expression
+
+```{r}
+keep <- filterByExpr(y, group = y$samples$group)
+y <- y[keep, , keep.lib.sizes = FALSE]
+```
+
+### Compute TMM scaling factors
+
+```{r}
+y <- normLibSizes(y)
+lcpm <- cpm(y, log = TRUE)
+```
+
+### QC plots
+
+Library sizes
+
+```{r}
+png(here(figures, "library-sizes.png"), width = 9, height = 5, units = "in", res = 300)
+par(mar = c(8, 4, 4, 1))
+barplot(
+  y$samples$lib.size / 1e6,
+  names.arg = rownames(y$samples),
+  col = as.integer(y$samples$patient_id) + 1,
+  las = 2,
+  ylab = "Library size (millions)",
+  main = "Library Sizes"
+)
+legend(
+  "topright",
+  legend = levels(y$samples$patient_id),
+  fill = seq_along(levels(y$samples$patient_id)) + 1
+)
+dev.off()
+```
+
+MDS plots coloured by patient, batch and treatment time. The 01 data clustered by patient and
+then treatment status, and batch 1 (NextSeq) differs from batches 3/4 (HiSeq).
+
+```{r}
+mds_vars <- c("Patient" = "patient_id", "Batch" = "batch", "Treatment Time" = "trt_time")
+
+png(here(figures, "mds.png"), width = 15, height = 5, units = "in", res = 300)
+par(mfrow = c(1, 3))
+for (i in seq_along(mds_vars)) {
+  v <- y$samples[[mds_vars[i]]]
+  plotMDS(
+    lcpm,
+    col = as.integer(v),
+    pch = 19,
+    main = paste("By", names(mds_vars)[i]),
+    gene.selection = "common",
+    top = 1e3
+  )
+  legend("topright", legend = levels(v), col = seq_along(levels(v)), pch = 19)
+}
+dev.off()
+```
+
+RLE and density plots
+
+```{r}
+png(here(figures, "rle-boxplot.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_boxplot2(lcpm, metadata = y$samples, fill_by = "batch", rle = TRUE, las = 2)
+dev.off()
+
+png(here(figures, "lib-density.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_density2(lcpm, metadata = y$samples, col_by = "batch")
+dev.off()
+```
+
+Use limma to regress away batch from the logCPMs. This version is saved for the meta-analysis
+and visualisation; batch is a term in the DE models.
+
+```{r}
+design0 <- model.matrix(~ patient_id + trt_time, data = y$samples)
+stopifnot(identical(rownames(design0), colnames(lcpm)))
+
+lcpm.c <- limma::removeBatchEffect(lcpm, batch = y$samples$batch, design = design0)
+
+png(here(figures, "mds2.png"), width = 10, height = 5, units = "in", res = 300)
+par(mfrow = c(1, 2))
+for (v in c("batch", "trt_time")) {
+  f <- y$samples[[v]]
+  plotMDS(
+    lcpm.c,
+    col = as.integer(f),
+    pch = 19,
+    main = paste("By", v, "(Batch Corrected)"),
+    gene.selection = "common",
+    top = 1e3
+  )
+  legend("topright", legend = levels(f), col = seq_along(levels(f)), pch = 19)
+}
+dev.off()
+```
+
+### Perform DE testing
+
+Primary model: paired on- vs pre-treatment within patient, adjusting for batch
+
+```{r}
+design.trt <- model.matrix(~ patient_id + batch + trt_time, data = y$samples)
+stopifnot(limma::is.fullrank(design.trt), identical(rownames(design.trt), colnames(y)))
+
+fit.trt <- voomLmFit(y, design = design.trt, sample.weights = TRUE)
+fit.trt <- limma::eBayes(fit.trt, robust = TRUE)
+```
+
+Secondary model: smooth time trend in weeks (natural spline, 3 df) within patient, adjusting for
+batch. The spline coefficients are tested jointly with an F-test, so there is no logFC.
+
+```{r}
+X <- splines::ns(y$samples$time_weeks, df = 3)
+colnames(X) <- paste0("ns", 1:3)
+design.time <- cbind(model.matrix(~ patient_id + batch, data = y$samples), X)
+spline_coefs <- grep("^ns", colnames(design.time))
+stopifnot(limma::is.fullrank(design.time), length(spline_coefs) == 3)
+
+fit.time <- voomLmFit(y, design = design.time, sample.weights = TRUE)
+fit.time <- limma::eBayes(fit.time, robust = TRUE)
+```
+
+Combine all results into a list of data.frames
+
+```{r}
+results <- list(
+  "pd1_on_vs_pre" = limma_to_df(fit.trt, coef = "trt_timeon"),
+  "pd1_time" = limma_to_df(fit.time, coef = spline_coefs)
+)
+
+for (nm in names(results)) {
+  fwrite(results[[nm]], here(datafiles, paste0(nm, ".tsv")), sep = "\t")
+}
+```
+
+Show the voom sample weights. Low weights point to samples that could be outliers.
+
+```{r}
+png(here(figures, "voom-sample-weights.png"), width = 10, height = 5, units = "in", res = 300)
+par(mfrow = c(1, 2), mar = c(8, 4, 4, 1))
+barplot(
+  fit.trt$targets$sample.weight,
+  names.arg = rownames(fit.trt$targets),
+  col = as.integer(y$samples$batch) + 1,
+  las = 2,
+  main = "Sample Weights (On vs Pre)"
+)
+abline(h = 1, lty = 2)
+barplot(
+  fit.time$targets$sample.weight,
+  names.arg = rownames(fit.time$targets),
+  col = as.integer(y$samples$batch) + 1,
+  las = 2,
+  main = "Sample Weights (Time Spline)"
+)
+abline(h = 1, lty = 2)
+legend("topright", legend = levels(y$samples$batch), fill = seq_along(levels(y$samples$batch)) + 1)
+dev.off()
+```
+
+Show volcano and MD plots of the on vs pre results
+
+```{r}
+res <- results[["pd1_on_vs_pre"]]
+ftype <- res$feature_type
+
+# Genes
+png(here(figures, "differential-expression_gene.png"), width = 6, height = 10, units = "in", res = 300)
+par(mfrow = c(2, 1))
+plot_volcano2(
+  res[ftype == "gene", ],
+  lab = "label",
+  label_sig = TRUE,
+  fdr = 0.1,
+  main = "On vs Pre (anti-PD-1, NR)"
+)
+plot_md2(
+  res[ftype == "gene", ],
+  lab = "label",
+  label_sig = TRUE,
+  fdr = 0.1,
+  main = "On vs Pre (anti-PD-1, NR)"
+)
+dev.off()
+
+# TE subfamilies
+png(here(figures, "differential-expression_te-subfamily.png"), width = 6, height = 10, units = "in", res = 300)
+par(mfrow = c(2, 1))
+plot_volcano2(res[ftype == "TE", ], fdr = 0.1, main = "On vs Pre (anti-PD-1, NR)")
+plot_md2(res[ftype == "TE", ], fdr = 0.1, main = "On vs Pre (anti-PD-1, NR)")
+dev.off()
+```
+
+Show the fitted population time trends of the significant TE subfamilies from the spline model.
+Each curve is the spline part of the fit (patient and batch effects removed), centred at the
+first timepoint.
+
+```{r}
+de_tes <- subset(
+  results[["pd1_time"]],
+  FDR < 0.1 & feature_type == "TE",
+  select = "feature_id",
+  drop = TRUE
+)
+
+time_grid <- seq(min(y$samples$time_weeks), max(y$samples$time_weeks), length.out = 100)
+X.grid <- predict(X, newx = time_grid)
+trends <- fit.time$coefficients[de_tes, spline_coefs, drop = FALSE] %*% t(X.grid)
+trends <- trends - trends[, 1]
+
+png(here(figures, "significant-te-subfamily-trends.png"), width = 8, height = 6, units = "in", res = 300)
+plot.new()
+plot.window(xlim = range(time_grid), ylim = if (length(de_tes)) range(trends) else c(-1, 1))
+grid()
+for (de_te in de_tes) {
+  lines(time_grid, trends[de_te, ], col = adjustcolor("black", alpha.f = 0.3))
+}
+rug(unique(y$samples$time_weeks))
+axis(1, lwd = 0, font.axis = 2)
+axis(2, lwd = 0, font.axis = 2)
+title(xlab = "Time (weeks)")
+title(ylab = "Fitted log2 fold change vs start")
+title(main = paste0("Significant TE Subfamilies Across Weeks (n = ", length(de_tes), ")"), adj = 0)
+dev.off()
+```
+
+## Save the final SE object for meta-analysis
+
+```{r}
+design_notes <- c(
+  "Anti-PD-1 subset only: patients 208, 39, 42 (n = 25 libraries); patient 148 (single sample) and patient 62 (combination therapy) dropped.",
+  "All retained samples are non-responders; no responder contrast is possible. Results are on- vs pre-treatment / time effects within NR patients.",
+  "Primary model ~ patient_id + batch + trt_time (pd1_on_vs_pre); secondary ~ patient_id + batch + ns(time_weeks, 3) F-test (pd1_time).",
+  "Batch 1 = NextSeq 500, batches 3/4 = HiSeq 2000; batch is modelled and removed from logcounts with removeBatchEffect.",
+  "Pseudo-replication: 25 libraries cover ~8 patient x timepoint events (cross-platform re-sequencing and 5 patient 39 day 21 libraries); effective n = 3 patients, p-values anti-conservative.",
+  "GSM3190478 (patient 42) recoded from day 74 to day 73 (same biopsy event).",
+  "Patient 208 PD-1 'pre' samples may follow anti-CTLA-4; patient 42 'pre' samples were on dabrafenib+trametinib (absorbed by the patient term).",
+  "GEO deposit is a small, non-representative subset of the Auslander et al. 2018 MGH cohort.",
+  "Aggregated overdispersion was estimated from all loci; after the exon/UTR TE filter it is an approximation."
+)
+
+processed <- SummarizedExperiment(
+  assays = list(counts = y$counts, logcounts = lcpm.c),
+  colData = y$samples,
+  rowData = y$genes,
+  metadata = list(
+    results = results,
+    fit = list(pd1_on_vs_pre = fit.trt, pd1_time = fit.time),
+    design = list(pd1_on_vs_pre = design.trt, pd1_time = design.time),
+    design_notes = design_notes
+  )
+)
+
+saveRDS(processed, here(rdsfiles, "processed-se.rds"))
+```

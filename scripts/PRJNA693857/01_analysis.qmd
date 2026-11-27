@@ -117,18 +117,18 @@ Show differential expression plot
 ```{r}
 # Transcripts
 v1 <- plot_volcano(subset(results[[1]], feature_id %like% "^ENST")) + 
-  labs(title = "Pre vs Post")
+  labs(title = "Post vs Pre")
 m1 <- plot_md(subset(results[[1]], feature_id %like% "^ENST")) + 
-  labs(title =  "Pre vs Post")
+  labs(title =  "Post vs Pre")
 
 (v1 | m1)
 ggsave(here(figures, "differential-expression_tx.png"), width=12, height=6)
 
 # TEs
 v1 <- plot_volcano(subset(results[[1]], !feature_id %like% "^ENST")) + 
-  labs(title = "Pre vs Post")
+  labs(title = "Post vs Pre")
 m1 <- plot_md(subset(results[[1]], !feature_id %like% "^ENST")) + 
-  labs(title = "Pre vs Post")
+  labs(title = "Post vs Pre")
 
 (v1 | m1)
 ggsave(here(figures, "differential-expression_te.png"), width=12, height=6)

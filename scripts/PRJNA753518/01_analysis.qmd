@@ -64,7 +64,7 @@ The responder status was then listed in the supplementary table of the publicati
 [clinical data](https://www.ncbi.nlm.nih.gov/geo/download/?acc=GSE181815&format=file&file=GSE181815%5FClinicalData%2Exlsx) 
 from GEO
 
-## Filter for expression
+## Add response status
 
 ```{r}
 se$response <- ifelse(
