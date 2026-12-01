@@ -9,11 +9,14 @@ with limma-voom
 
 ## Design notes
 
-This script differs from `01_analysis.qmd` in the following ways (see `doc/design-audit.md`):
+These decisions are shared with `01_analysis.qmd` (see `doc/design-audit.md`). 01 is the edgeR
+transcript / TE-locus analysis; because edgeR has no random effects it replaces the patient
+blocking below with separate Pre and On fits plus a patient-fixed-effect change fit (see 01's
+Design notes).
 
-- **Visits are no longer pooled.** 01 compared response groups using Pre- and On-treatment biopsies
-  together, which counts 40 patients twice and mixes baseline (predictive) signal with on-treatment
-  biology. Riaz et al. (Cell 2017) ran response DE on pre-therapy samples only and analysed the
+- **Visits are not pooled.** An earlier version of 01 compared response groups using Pre- and
+  On-treatment biopsies together, which counts 40 patients twice and mixes baseline (predictive)
+  signal with on-treatment biology. Riaz et al. (Cell 2017) ran response DE on pre-therapy samples only and analysed the
   on- vs pre-therapy change within patients. Here a single cell-means model on `visit_response`
   is fit with `patient` as a blocking factor (`duplicateCorrelation` via `voomLmFit`), and
   contrasts are made within visit and for the On - Pre change.
@@ -77,7 +80,7 @@ limma_to_df <- function(fit, coef) {
 }
 
 design_notes <- c(
-  "01 pooled Pre and On biopsies into one response factor; 02 fits ~0 + visit_response with patient blocking (duplicateCorrelation) and contrasts within visit.",
+  "An earlier 01 pooled Pre and On biopsies into one response factor; 02 fits ~0 + visit_response with patient blocking (duplicateCorrelation) and contrasts within visit.",
   "Patient and visit parsed from GEO titles in samples.csv read1 file names; not present in the SRA run table.",
   "Response UNK removed (GSM2420273 Pt76_Pre, GSM2420365 Pt16_On).",
   "Patient 3 removed (GSM2420323, GSM2420324; PRCR), excluded as a transcriptome outlier by Riaz et al. 2017.",

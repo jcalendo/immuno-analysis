@@ -13,7 +13,6 @@ suppressPackageStartupMessages(library(coriell))
 suppressPackageStartupMessages(library(here))
 suppressPackageStartupMessages(library(data.table))
 suppressPackageStartupMessages(library(ggplot2))
-suppressPackageStartupMessages(library(patchwork))
 suppressPackageStartupMessages(library(SummarizedExperiment))
 suppressPackageStartupMessages(library(edgeR))
 
@@ -141,22 +140,18 @@ Show differential expression plot
 
 ```{r}
 # Transcripts
-v1 <- plot_volcano(subset(results[[1]], feature_id %like% "^ENST")) + 
-  labs(title = "Relapse vs No-Relapse")
-m1 <- plot_md(subset(results[[1]], feature_id %like% "^ENST")) + 
-  labs(title =  "Relapse vs No-Relapse")
-
-(v1 | m1)
-ggsave(here(figures, "differential-expression_tx.png"), width=12, height=6)
+png(here(figures, "differential-expression_tx.png"), width = 12, height = 6, units = "in", res = 300)
+par(mfrow = c(1, 2), mar = c(6, 4, 3, 1))
+coriell::plot_volcano2(subset(results[[1]], feature_id %like% "^ENST"), fdr = 0.05, main = "Relapse vs No-Relapse")
+coriell::plot_md2(subset(results[[1]], feature_id %like% "^ENST"), fdr = 0.05, main = "Relapse vs No-Relapse")
+dev.off()
 
 # TEs
-v1 <- plot_volcano(subset(results[[1]], !feature_id %like% "^ENST")) + 
-  labs(title = "Relapse vs No-Relapse")
-m1 <- plot_md(subset(results[[1]], !feature_id %like% "^ENST")) + 
-  labs(title = "Relapse vs No-Relapse")
-
-(v1 | m1)
-ggsave(here(figures, "differential-expression_te.png"), width=12, height=6)
+png(here(figures, "differential-expression_te.png"), width = 12, height = 6, units = "in", res = 300)
+par(mfrow = c(1, 2), mar = c(6, 4, 3, 1))
+coriell::plot_volcano2(subset(results[[1]], !feature_id %like% "^ENST"), fdr = 0.05, main = "Relapse vs No-Relapse")
+coriell::plot_md2(subset(results[[1]], !feature_id %like% "^ENST"), fdr = 0.05, main = "Relapse vs No-Relapse")
+dev.off()
 ```
 
 ## Save the final SE object for meta-analysis

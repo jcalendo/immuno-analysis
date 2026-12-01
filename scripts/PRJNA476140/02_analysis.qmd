@@ -8,14 +8,16 @@ Aggregate counts to genes and TE subfamilies and test for differential expressio
 
 ## Design notes
 
-These are the changes from `01_analysis.qmd`, based on the design audit of this project:
+These are the changes from the original `01_analysis.qmd`, based on the design audit of this project.
+`01_analysis.qmd` has since been updated to use the same samples, batch term, models and result
+names (edgeR QL on transcripts and TE loci), so only the DE engine and feature level now differ:
 
  - Only the anti-PD-1 subset is analysed, as in 01. MGH Patient 148 (one sample) and MGH Patient
    62 are dropped. Patient 62 is dropped because they received anti-PD-1+anti-CTLA-4 (likely
    induction followed by anti-PD-1 maintenance), not because the samples are mislabeled.
  - All 25 retained samples (patients 208 [5], 39 [10] and 42 [10]) are non-responders. Only 3 R samples exist in
    the whole deposit (patient 148 and the combination patient 422), so **no responder contrast is
-   possible**. The 01 result name `pd1_response` was misleading. Here the results are called
+   possible**. The original 01 result name `pd1_response` was misleading. Here the results are called
    `pd1_on_vs_pre` and `pd1_time`: a treatment/time effect within non-responders.
  - Sequencing batch is now modelled. Batch 1 is NextSeq 500 (~130 bp reads) and batches 3/4 are
    HiSeq 2000 (152 bp reads). Batch varies within patient and timepoint, so it is estimable.
@@ -41,8 +43,6 @@ These are the changes from `01_analysis.qmd`, based on the design audit of this 
 suppressPackageStartupMessages(library(coriell))
 suppressPackageStartupMessages(library(here))
 suppressPackageStartupMessages(library(data.table))
-suppressPackageStartupMessages(library(ggplot2))
-suppressPackageStartupMessages(library(patchwork))
 suppressPackageStartupMessages(library(SummarizedExperiment))
 suppressPackageStartupMessages(library(edgeR))
 suppressPackageStartupMessages(library(rmskProfiler))
@@ -359,7 +359,7 @@ ftype <- res$feature_type
 
 # Genes
 png(here(figures, "differential-expression_gene.png"), width = 6, height = 10, units = "in", res = 300)
-par(mfrow = c(2, 1))
+par(mfrow = c(2, 1), mar = c(6, 4, 3, 1))
 plot_volcano2(
   res[ftype == "gene", ],
   lab = "label",
@@ -378,7 +378,7 @@ dev.off()
 
 # TE subfamilies
 png(here(figures, "differential-expression_te-subfamily.png"), width = 6, height = 10, units = "in", res = 300)
-par(mfrow = c(2, 1))
+par(mfrow = c(2, 1), mar = c(6, 4, 3, 1))
 plot_volcano2(res[ftype == "TE", ], fdr = 0.1, main = "On vs Pre (anti-PD-1, NR)")
 plot_md2(res[ftype == "TE", ], fdr = 0.1, main = "On vs Pre (anti-PD-1, NR)")
 dev.off()

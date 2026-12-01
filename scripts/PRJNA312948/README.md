@@ -29,8 +29,8 @@
 | SRA run table (`doc/PRJNA312948_SraRunTable.csv`) | 28 runs (SRR3184279-SRR3184306) | 1 run per GSM, all PAIRED |
 | `samples.csv` | 28 rows | 1:1 GSM to SRR. read1 and read2 are present for every row |
 | `data/PRJNA312948/03_rmskProfiler/se.rds` | 28 columns (GSM ids) | ~1.71M features (prior audit) |
-| 01_analysis.qmd after filtering | 27 | Drops Pt16 (on-treatment): PD 12, PR 10, CR 5 |
-| 02_analysis.qmd after filtering | 26 | Also drops GSM2069843 (second Pt27 biopsy): PD 12, PR 10, CR 4 |
+| 01_analysis.qmd after filtering | 26 | Drops Pt16 (on-treatment) and GSM2069843 (second Pt27 biopsy): PD 12, PR 10, CR 4 (same as 02) |
+| 02_analysis.qmd after filtering | 26 | Drops Pt16 (on-treatment) and GSM2069843 (second Pt27 biopsy): PD 12, PR 10, CR 4 |
 
 - **Tissue.** GEO `tissue` says "Melanoma biopsies". RNA was extracted with the mirVana kit. Whether the tissue was fresh-frozen or FFPE is **not reported** in GEO or in the paper's main text. [GEO]
 - **Library prep.** Poly(A) enrichment. Two kits were used: **TruSeq RNA Sample Prep Kit v2 (unstranded)** and **KAPA stranded RNA kit (stranded)** (GEO extract protocol). Per sample, GEO `stranded/unstranded rnaseq` gives 21 unstranded and 7 stranded. The paper does not mention that two protocols were used. [GEO]

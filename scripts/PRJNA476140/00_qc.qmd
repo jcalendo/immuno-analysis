@@ -1,0 +1,237 @@
+---
+title: PRJNA476140 QC
+format: html
+author: Gennaro Calendo
+---
+
+Quality control of the `fastp` and `Salmon` outputs, summarized with `MultiQC` and imported with
+`TidyMultiqc`. Decide whether the samples meet quality standards before running downstream
+analyses.
+
+The `MultiQC` data were generated with:
+
+```
+multiqc data/PRJNA476140/01_fastp data/PRJNA476140/02_salmon \
+  -o data/PRJNA476140/04_multiqc -n multiqc --force --data-format json
+```
+
+## Set up
+
+```{r}
+suppressPackageStartupMessages(library(here))
+suppressPackageStartupMessages(library(data.table))
+suppressPackageStartupMessages(library(ggplot2))
+suppressPackageStartupMessages(library(patchwork))
+suppressPackageStartupMessages(library(TidyMultiqc))
+
+project <- "PRJNA476140"
+
+datafiles <- here("results", project, "data-files", "00")
+figures <- here("results", project, "figures", "00")
+
+invisible(sapply(c(datafiles, figures), dir.create, showWarnings = F, recursive = T))
+```
+
+## QC thresholds
+
+Per-sample thresholds for bulk RNA-seq. Read depth uses Salmon's processed fragments (read pairs
+for PE data), because fastp counts both mates. Duplication is reported but not flagged as a
+failure: high duplication is expected in RNA-seq from highly expressed transcripts.
+
+```{r}
+thresholds <- data.table(
+  metric = c("fragments_m", "pct_passed_filter", "pct_q30", "pct_mapped"),
+  fail = c(5, 70, 70, 40),
+  warn = c(10, 85, 80, 60)
+)
+dup_warn <- 50
+thresholds
+```
+
+## Import `MultiQC` data
+
+```{r}
+mqc <- load_multiqc(
+  here("data", project, "04_multiqc", "multiqc_data", "multiqc_data.json"),
+  sections = "general"
+)
+setDT(mqc)
+setnames(mqc, sub("^(general|metadata)\\.", "", names(mqc)))
+
+samples <- fread(here("scripts", project, "samples.csv"))
+```
+
+`fastp` reports one row per run (SRR), `Salmon` one row per sample (GSM). Map runs to samples
+using `samples.csv`.
+
+```{r}
+fastp <- mqc[sample_id %like% "^SRR"]
+fastp[, run := sub("^(SRR[0-9]+).*", "\\1", sample_id)]
+fastp <- merge(fastp, samples[, .(run, sample)], by = "run")
+
+salmon <- mqc[sample_id %like% "^GSM"]
+setnames(salmon, "sample_id", "sample")
+
+stopifnot(
+  setequal(fastp$run, samples$run),
+  setequal(salmon$sample, unique(samples$sample))
+)
+```
+
+## Run-level `fastp` metrics aggregated to samples
+
+Counts are summed over runs; rates are weighted by reads.
+
+```{r}
+fastp_sample <- fastp[,
+  .(
+    n_runs = .N,
+    raw_reads = sum(before_filtering_total_reads),
+    passed_reads = sum(filtering_result_passed_filter_reads),
+    pct_q30 = 100 * sum(after_filtering_q30_bases) / sum(after_filtering_total_bases),
+    pct_q30_raw = 100 * sum(before_filtering_q30_bases) / sum(before_filtering_total_bases),
+    pct_gc = 100 *
+      weighted.mean(after_filtering_gc_content, after_filtering_total_bases),
+    pct_dup = weighted.mean(pct_duplication, before_filtering_total_reads),
+    pct_adapter = 100 *
+      sum(adapter_cutting_adapter_trimmed_reads) / sum(before_filtering_total_reads),
+    read_length = weighted.mean(before_filtering_read1_mean_length, before_filtering_total_reads)
+  ),
+  by = sample
+]
+fastp_sample[, pct_passed_filter := 100 * passed_reads / raw_reads]
+```
+
+## Per-sample QC table
+
+```{r}
+qc <- merge(
+  fastp_sample,
+  salmon[, .(
+    sample,
+    fragments = num_processed,
+    mapped = num_mapped,
+    pct_mapped = percent_mapped,
+    library_type = expected_format,
+    frag_length_mean
+  )],
+  by = "sample"
+)
+qc[, fragments_m := fragments / 1e6]
+
+flag_metric <- function(x, fail, warn) {
+  fcase(x < fail, "FAIL", x < warn, "WARN", default = "PASS")
+}
+for (i in seq_len(nrow(thresholds))) {
+  m <- thresholds$metric[i]
+  qc[, paste0("flag_", m) := flag_metric(get(m), thresholds$fail[i], thresholds$warn[i])]
+}
+qc[, flag_dup := fifelse(pct_dup > dup_warn, "WARN", "PASS")]
+
+# Project-level outliers on log depth and mapping rate (robust z-score)
+robust_z <- function(x) (x - median(x)) / mad(x)
+qc[, z_log_depth := robust_z(log10(fragments))]
+qc[, z_mapped := robust_z(pct_mapped)]
+qc[, outlier := abs(z_log_depth) > 3 | abs(z_mapped) > 3]
+qc[is.na(outlier), outlier := FALSE]
+
+flag_cols <- grep("^flag_", names(qc), value = TRUE)
+qc[,
+  qc_status := fcase(
+    rowSums(.SD == "FAIL") > 0, "FAIL",
+    rowSums(.SD == "WARN") > 0 | outlier, "WARN",
+    default = "PASS"
+  ),
+  .SDcols = flag_cols
+]
+qc[,
+  qc_reasons := apply(.SD, 1, \(r) {
+    bad <- r[r != "PASS"]
+    if (length(bad) == 0) return("")
+    paste0(sub("^flag_", "", names(bad)), ":", bad, collapse = ";")
+  }),
+  .SDcols = flag_cols
+]
+qc[outlier == TRUE, qc_reasons := paste0(qc_reasons, fifelse(qc_reasons == "", "", ";"), "outlier")]
+
+qc[, qc_status := factor(qc_status, levels = c("FAIL", "WARN", "PASS"))]
+setorder(qc, qc_status, fragments)
+qc[,
+  .(
+    sample, n_runs, fragments_m = round(fragments_m, 1),
+    pct_passed_filter = round(pct_passed_filter, 1), pct_q30 = round(pct_q30, 1),
+    pct_mapped = round(pct_mapped, 1), pct_dup = round(pct_dup, 1), library_type,
+    qc_status, qc_reasons
+  )
+]
+```
+
+Library types inferred by Salmon:
+
+```{r}
+qc[, .N, by = library_type]
+```
+
+## QC plots
+
+```{r}
+qc[, sample := factor(sample, levels = qc[order(fragments)]$sample)]
+status_cols <- c(PASS = "grey50", WARN = "darkorange", FAIL = "firebrick")
+
+qc_plot <- function(dt, y, ylab, hlines) {
+  ggplot(dt, aes(x = sample, y = .data[[y]], fill = qc_status)) +
+    geom_col() +
+    geom_hline(yintercept = hlines, linetype = "dashed", colour = c("firebrick", "darkorange")[seq_along(hlines)]) +
+    scale_fill_manual(values = status_cols, drop = FALSE) +
+    labs(x = NULL, y = ylab, fill = "QC") +
+    theme_bw() +
+    theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 6))
+}
+
+p1 <- qc_plot(qc, "fragments_m", "Fragments (M)", c(5, 10))
+p2 <- qc_plot(qc, "pct_mapped", "Salmon mapping rate (%)", c(40, 60))
+p3 <- qc_plot(qc, "pct_passed_filter", "fastp reads passing filter (%)", c(70, 85))
+p4 <- qc_plot(qc, "pct_q30", "Bases >= Q30 after filtering (%)", c(70, 80))
+p5 <- qc_plot(qc, "pct_dup", "Duplication (%)", dup_warn)
+p6 <- ggplot(qc, aes(x = pct_gc, y = pct_mapped, colour = library_type)) +
+  geom_point(size = 2) +
+  labs(x = "GC content (%)", y = "Mapping rate (%)", colour = "Library type") +
+  theme_bw()
+
+(p1 | p2) / (p3 | p4) / (p5 | p6) + plot_layout(guides = "collect")
+ggsave(here(figures, "qc-metrics.png"), width = 14, height = 12)
+```
+
+## QC verdict
+
+The project passes when no sample fails a threshold. Warnings and outliers are reported but do
+not block downstream analysis.
+
+```{r}
+verdict <- qc[,
+  .(
+    project = project,
+    n_samples = .N,
+    n_pass = sum(qc_status == "PASS"),
+    n_warn = sum(qc_status == "WARN"),
+    n_fail = sum(qc_status == "FAIL"),
+    median_fragments_m = round(median(fragments_m), 1),
+    min_fragments_m = round(min(fragments_m), 1),
+    median_pct_mapped = round(median(pct_mapped), 1),
+    min_pct_mapped = round(min(pct_mapped), 1),
+    median_pct_q30 = round(median(pct_q30), 1),
+    library_types = paste(sort(unique(library_type)), collapse = ","),
+    failed_samples = paste(sample[qc_status == "FAIL"], collapse = ","),
+    warned_samples = paste(sample[qc_status == "WARN"], collapse = ",")
+  )
+]
+verdict[, overall := fifelse(n_fail == 0, "PASS", "FAIL")]
+t(verdict)
+```
+
+## Save
+
+```{r}
+fwrite(qc, here(datafiles, "qc-summary.tsv"), sep = "\t")
+fwrite(verdict, here(datafiles, "qc-verdict.tsv"), sep = "\t")
+```

@@ -23,9 +23,9 @@ This analysis follows `01_analysis.qmd` but differs from it in a few ways:
    `voomLmFit()` (sample weights on) and `eBayes(robust = TRUE)` instead of edgeR QL. Contrasts are
    PR vs PD and CR vs PD. A separate two-level fit, responders (CR + PR) vs non-responders (PD),
    matches the paper's pooled grouping.
- - The design used for `removeBatchEffect()` is built from `y$samples`. In 01 it was built from
-   `colData(se)`, which did not line up with the reordered columns of `lcpm`, so the 01 saved
-   logcounts are incorrect.
+ - The design used for `removeBatchEffect()` is built from `y$samples`, as in the current 01. An
+   earlier version of 01 built it from `colData(se)`, which did not line up with the reordered
+   columns of `lcpm`, so 01 logcounts saved before that fix are incorrect.
  - The stranded batch is partly confounded with study site (all VIC samples are stranded) and with
    CR (only one stranded CR patient remains). `study_site` is not modelled. Prior MAPKi treatment
    is unbalanced (PD 5/12, PR 6/10, CR 0/4) and a possible mediator of response, so it is shown on
@@ -417,7 +417,7 @@ titles <- c("PR_vs_PD" = "PR vs PD", "CR_vs_PD" = "CR vs PD", "R_vs_NR" = "R vs 
 
 # Genes
 png(here(figures, "differential-expression_gene.png"), width = 18, height = 10, units = "in", res = 300)
-par(mfrow = c(2, length(results)))
+par(mfrow = c(2, length(results)), mar = c(6, 4, 3, 1))
 for (nm in names(results)) {
   coriell::plot_volcano2(
     subset(results[[nm]], feature_type == "gene"),
@@ -425,7 +425,6 @@ for (nm in names(results)) {
     label_sig = TRUE,
     fdr = 0.1,
     x_axis_limits = c(-10, 10),
-    y_axis_limits = c(0, 4),
     main = titles[nm]
   )
 }
@@ -443,13 +442,12 @@ dev.off()
 
 # TE subfamilies
 png(here(figures, "differential-expression_te-subfamily.png"), width = 18, height = 10, units = "in", res = 300)
-par(mfrow = c(2, length(results)))
+par(mfrow = c(2, length(results)), mar = c(6, 4, 3, 1))
 for (nm in names(results)) {
   coriell::plot_volcano2(
     subset(results[[nm]], feature_type == "TE"),
     fdr = 0.1,
     x_axis_limits = c(-10, 10),
-    y_axis_limits = c(0, 3),
     main = titles[nm]
   )
 }
@@ -475,7 +473,7 @@ design_notes <- c(
   "Model: voomLmFit(~0 + group + batch, sample.weights = TRUE) + eBayes(robust = TRUE); contrasts PR - PD, CR - PD. R_vs_NR from a separate ~0 + responder + batch fit (CR + PR vs PD, pooled as in the paper).",
   "Batch (stranded vs unstranded) is partly confounded with study site (all VIC samples stranded) and CR (one stranded CR patient); study_site not modelled. CR_vs_PD rests on 4 patients.",
   "Prior MAPKi is unbalanced (PD 5/12, PR 6/10, CR 0/4) and a possible mediator of response; not modelled.",
-  "logcounts are log-CPM with the batch effect removed (removeBatchEffect, design built from y$samples). The 01 logcounts used a misaligned design and should not be used.",
+  "logcounts are log-CPM with the batch effect removed (removeBatchEffect, design built from y$samples). 01 logcounts saved before 01 was fixed used a misaligned design and should not be used.",
   "GEO lists Pembrolizumab for all samples; the paper says pembrolizumab or nivolumab. Treatment column not used."
 )
 

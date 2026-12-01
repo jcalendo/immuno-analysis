@@ -4,7 +4,37 @@ format: html
 author: Gennaro Calendo
 ---
 
-Import and prepare counts and sample metadata
+Import `rmskProfiler` transcript (ENST) and individual TE-locus counts and test for differential
+expression with edgeR quasi-likelihood
+
+## Design notes
+
+This study (Cloughesy et al., Nat Med 2019; GSE121810) randomized patients with recurrent,
+surgically resectable glioblastoma to neoadjuvant + adjuvant pembrolizumab or adjuvant-only
+pembrolizumab. RNA-seq is from the surgical resection, one specimen per patient (14 neoadjuvant,
+15 adjuvant). Neoadjuvant tumors were exposed to one dose of pembrolizumab 14 +/- 5 days before
+surgery, while adjuvant tumors were PD-1 naive when collected. The design follows
+`02_analysis.qmd` (gene / TE-subfamily limma-voom analysis); see its "Design notes".
+
+- **Contrast**: neoadjuvant vs adjuvant (adjuvant = reference). This is a **treatment-exposure**
+  effect (on-treatment vs naive), not a responder vs non-responder contrast. There is no RECIST
+  response in this study, so no response fit is possible.
+- **Design**: `~group`, where `group` is the therapy arm. There is one specimen per patient, so
+  there is no pairing or patient blocking. No batches are recorded (same center, instrument,
+  layout and library type for all runs) and GEO has no per-sample clinical covariates, so there
+  are no covariates.
+- **Samples**: all 29 are kept, as in 02 and the paper (14 vs 15). Earlier versions of this
+  script dropped GSM3447011 and GSM3447019 (both neoadjuvant) "by library density and
+  boxplots". Salmon mapping does not single them out (42.5% and 47.8%), so they are kept.
+- **Low mapping**: mapping rates are low and variable across the project (about 24-67%). Five
+  samples map below 40% (GSM3447036, GSM3447021, GSM3447020, GSM3447035, GSM3447034). They are
+  kept and flagged in `colData` (`percent_mapped`, `low_mapping`), not excluded. 02 down-weights
+  poor libraries with voom sample weights. edgeR QL has no equivalent sample-level quality
+  weights, so this fit is unweighted and relies on `robust = TRUE` for the dispersion and QL
+  priors. Interpret TE-locus results with this in mind, since intronic/intergenic background
+  varies by sample.
+- **logcounts**: TMM-normalized log2 CPM. With no batch or patient terms there is nothing to
+  remove with `removeBatchEffect()`, so the logcounts are not batch-corrected.
 
 ## Set up
 
@@ -12,8 +42,6 @@ Import and prepare counts and sample metadata
 suppressPackageStartupMessages(library(coriell))
 suppressPackageStartupMessages(library(here))
 suppressPackageStartupMessages(library(data.table))
-suppressPackageStartupMessages(library(ggplot2))
-suppressPackageStartupMessages(library(patchwork))
 suppressPackageStartupMessages(library(SummarizedExperiment))
 suppressPackageStartupMessages(library(edgeR))
 
@@ -22,6 +50,10 @@ figures <- here("results", "PRJNA498500", "figures", "01")
 rdsfiles <- here("results", "PRJNA498500", "rds-files", "01")
 
 invisible(sapply(c(datafiles, figures, rdsfiles), dir.create, showWarnings = F, recursive = T))
+
+# Samples dropped by earlier versions of this script (both neoadjuvant). Kept now; highlighted
+# in the QC plots only.
+old_outliers <- c("GSM3447011", "GSM3447019")
 ```
 
 ## Read in `rmskProfiler` counts
@@ -38,15 +70,67 @@ metadata <- fread(here("doc", "PRJNA498500_SraRunTable.csv"))
 metadata <- janitor::clean_names(metadata)
 ```
 
-Align with SE object and add as object metadata
+Patient IDs are only available in the GEO titles, which are embedded in the fastq file names
+
+```{r}
+samples <- fread(here("scripts", "PRJNA498500", "samples.csv"))
+samples[, patient := sub(".*_(Patient_[0-9]+)_tumor.*", "\\1", basename(read1))]
+stopifnot(all(grepl("^Patient_[0-9]+$", samples$patient)), !anyDuplicated(samples$sample))
+
+metadata <- merge(
+  metadata,
+  samples[, .(geo_accession_exp = sample, patient)],
+  by = "geo_accession_exp",
+  all.x = TRUE
+)
+```
+
+Add Salmon mapping rates. Samples below 40% are flagged, not excluded.
+
+```{r}
+metadata[,
+  percent_mapped := vapply(
+    geo_accession_exp,
+    \(x) {
+      f <- here("data", "PRJNA498500", "02_salmon", x, "aux_info", "meta_info.json")
+      if (file.exists(f)) jsonlite::read_json(f)$percent_mapped else NA_real_
+    },
+    numeric(1)
+  )
+]
+metadata[, low_mapping := percent_mapped < 40]
+```
+
+Align with SE object and add as object metadata. Recode therapy into a factor with adjuvant
+(PD-1 naive at resection) as the reference.
 
 ```{r}
 setDF(metadata, rownames = metadata$geo_accession_exp)
+stopifnot(all(colnames(se) %in% rownames(metadata)))
 metadata <- metadata[colnames(se), ]
+
+metadata$arm <- factor(
+  metadata$therapy,
+  levels = c("adjuvant pembrolizumab", "neoadjuvant pembrolizumab"),
+  labels = c("adjuvant", "neoadjuvant")
+)
+
+# One specimen per patient: no pairing or blocking needed
+stopifnot(
+  identical(rownames(metadata), colnames(se)),
+  !anyNA(metadata$arm),
+  !anyNA(metadata$patient),
+  !anyDuplicated(metadata$patient),
+  !anyNA(metadata$percent_mapped),
+  ncol(se) == 29
+)
+
 colData(se) <- cbind(colData(se), metadata)
+table(se$arm)
+subset(metadata, low_mapping, select = c("geo_accession_exp", "arm", "percent_mapped"))
 ```
 
-## Remove any TEs within exons 
+## Remove any TEs within exons
 
 ```{r}
 # Select hash IDs in exons to drop
@@ -61,27 +145,27 @@ drop_te <- subset(
 se <- se[!rownames(se) %chin% drop_te, ]
 ```
 
-## Drop outlier samples
-
-By library density and boxplots
-
-```{r}
-se <- se[, !colnames(se) %in% c("GSM3447011", "GSM3447019")]
-```
-
 ## `edgeR` pipeline
 
 This study does not actually have response RECIST categories. They simply report:
 
 >multi institution clinical trial to evaluate immune responses and survival following neoadjuvant and/or adjuvant therapy with pembrolizumab, a programmed cell death protein 1 (PD-1) monoclonal antibody, in 35 patients with recurrent, surgically resectable glioblastoma. Patients who were randomized to receive neoadjuvant pembrolizumab, with continued adjuvant therapy following surgery, had significantly extended overall survival compared to patients that were randomized to receive adjuvant, post-surgical PD-1 blockade alone (hazard ratio = 0.39; P = 0.04, log-rank test). Neoadjuvant PD-1 blockade was associated with upregulation of T cell and interferon-γ-related genes, but downregulation of cell cycle related genes within the tumor, which was not seen in patients that received adjuvant therapy alone.
 
+The only contrast is therefore neoadjuvant (on-treatment) vs adjuvant (naive) on all 29 samples.
+
 ### Filter for expression
 
 ```{r}
 y <- SE2DGEList(se)
-y$samples$group <- y$samples$therapy
+y$samples$group <- y$samples$arm
+stopifnot(
+  identical(rownames(y$samples), colnames(se)),
+  nlevels(y$samples$group) == 2,
+  !anyNA(y$samples$group)
+)
+table(y$samples$group)
 
-keep <- filterByExpr(y)
+keep <- filterByExpr(y, group = y$samples$group)
 y <- y[keep, , keep.lib.sizes = FALSE]
 ```
 
@@ -89,17 +173,41 @@ y <- y[keep, , keep.lib.sizes = FALSE]
 
 ```{r}
 y <- normLibSizes(y)
+lcpm <- cpm(y, log = TRUE)
+stopifnot(identical(colnames(lcpm), rownames(y$samples)))
 ```
 
-Show the MDS plot of the normalized counts. 
+Show the MDS plot of the normalized counts, by therapy and by Salmon mapping rate. Triangles
+mark the samples dropped by earlier versions of this script.
 
 ```{r}
-png(here(figures, "mds.png"), width = 6, height = 5, units = "in", res = 300)
-plotMDS(y, col = factor(y$samples$group), pch = 19, main = "By Therapy")
+png(here(figures, "mds.png"), width = 12, height = 5, units = "in", res = 300)
+par(mfrow = c(1, 2))
+mds <- plotMDS(
+  lcpm,
+  col = y$samples$group,
+  pch = ifelse(colnames(y) %in% old_outliers, 17, 19),
+  main = "By Therapy"
+)
 legend(
   "bottomleft",
-  legend = c("adjuvant pembrolizumab", "neoadjuvant pembrolizumab"),
-  col = palette()[1:2],
+  legend = c(levels(y$samples$group), "previously dropped"),
+  col = c(palette()[seq_along(levels(y$samples$group))], "black"),
+  pch = c(rep(19, nlevels(y$samples$group)), 17),
+  cex = 0.8
+)
+
+map_bin <- cut(y$samples$percent_mapped, breaks = c(0, 40, 50, 100))
+plot(
+  mds,
+  col = map_bin,
+  pch = ifelse(colnames(y) %in% old_outliers, 17, 19),
+  main = "By Mapping Rate"
+)
+legend(
+  "bottomleft",
+  legend = paste0(levels(map_bin), "%"),
+  col = palette()[seq_along(levels(map_bin))],
   pch = 19,
   cex = 0.8
 )
@@ -109,14 +217,12 @@ dev.off()
 Show QC plots
 
 ```{r}
-lcpm <- cpm(y, log = TRUE)
-
 png(here(figures, "rle-boxplot.png"), width = 9, height = 6, units = "in", res = 300)
-plot_boxplot2(lcpm, metadata = y$samples, fill_by = "therapy", rle = TRUE)
+plot_boxplot2(lcpm, metadata = y$samples, fill_by = "group", rle = TRUE, las = 2)
 dev.off()
 
 png(here(figures, "lib-density.png"), width = 9, height = 6, units = "in", res = 300)
-plot_density2(lcpm, metadata = y$samples, col_by = "therapy")
+plot_density2(lcpm, metadata = y$samples, col_by = "group")
 dev.off()
 ```
 
@@ -124,10 +230,16 @@ dev.off()
 
 ```{r}
 design <- model.matrix(~group, data = y$samples)
+stopifnot(
+  identical(rownames(design), colnames(y)),
+  limma::is.fullrank(design),
+  nrow(design) - ncol(design) > 0
+)
+
 fit <- glmQLFit(y, design = design, robust = TRUE)
 
 # Test for differential expression
-na_vs_a <- glmQLFTest(fit, coef = 2)
+na_vs_a <- glmQLFTest(fit, coef = "groupneoadjuvant")
 
 # Combine all results into a list of data.frames
 results <- list("neoadjuvant_vs_adjuvant" = edger_to_df(na_vs_a))
@@ -137,32 +249,43 @@ Show differential expression plot
 
 ```{r}
 # Transcripts
-v1 <- plot_volcano(subset(results[[1]], feature_id %like% "^ENST"), fdr = 0.1) +
-  labs(title = "Neoadjuvant vs Adjuvant")
-m1 <- plot_md(subset(results[[1]], feature_id %like% "^ENST"), fdr = 0.1) +
-  labs(title = "Neoadjuvant vs Adjuvant")
-
-(v1 | m1)
-ggsave(here(figures, "differential-expression_tx.png"), width = 12, height = 6)
+png(here(figures, "differential-expression_tx.png"), width = 12, height = 6, units = "in", res = 300)
+par(mfrow = c(1, 2), mar = c(6, 4, 3, 1))
+plot_volcano2(subset(results[[1]], feature_id %like% "^ENST"), fdr = 0.1, main = "Neoadjuvant vs Adjuvant")
+plot_md2(subset(results[[1]], feature_id %like% "^ENST"), fdr = 0.1, main = "Neoadjuvant vs Adjuvant")
+dev.off()
 
 # TEs
-v1 <- plot_volcano(subset(results[[1]], !feature_id %like% "^ENST"), fdr = 0.1) +
-  labs(title = "Neoadjuvant vs Adjuvant")
-m1 <- plot_md(subset(results[[1]], !feature_id %like% "^ENST"), fdr = 0.1) +
-  labs(title = "Neoadjuvant vs Adjuvant")
-
-(v1 | m1)
-ggsave(here(figures, "differential-expression_te.png"), width = 12, height = 6)
+png(here(figures, "differential-expression_te.png"), width = 12, height = 6, units = "in", res = 300)
+par(mfrow = c(1, 2), mar = c(6, 4, 3, 1))
+plot_volcano2(subset(results[[1]], !feature_id %like% "^ENST"), fdr = 0.1, main = "Neoadjuvant vs Adjuvant")
+plot_md2(subset(results[[1]], !feature_id %like% "^ENST"), fdr = 0.1, main = "Neoadjuvant vs Adjuvant")
+dev.off()
 ```
 
 ## Save the final SE object for meta-analysis
 
+`logcounts` are TMM-normalized log2 CPM. There are no batch or patient terms to remove.
+
 ```{r}
+design_notes <- c(
+  "Contrast is neoadjuvant (one pembrolizumab dose ~2 weeks before surgery) vs adjuvant (PD-1 naive at resection): a treatment-exposure effect, not a response contrast. No RECIST response in this study.",
+  "Design ~group (adjuvant reference). One surgical specimen per patient; no pairing or blocking. No batches recorded and no per-sample clinical covariates in GEO.",
+  "All 29 samples kept, matching 02 and the paper. GSM3447011 and GSM3447019 (dropped in earlier versions of 01) are kept; Salmon mapping does not single them out.",
+  "Salmon mapping rates are low and variable (~24-67%); samples < 40% are flagged in colData$low_mapping, not excluded. edgeR QL fit is unweighted (02 uses voom sample weights instead).",
+  "logcounts are TMM log2 CPM, not batch-corrected (no batch terms in the design)."
+)
+
 processed <- SummarizedExperiment(
   assays = list(counts = y$counts, logcounts = lcpm),
   colData = y$samples,
   rowData = y$genes,
-  metadata = list(results = results, fit = fit, design = design)
+  metadata = list(
+    results = results,
+    fit = fit,
+    design = design,
+    design_notes = design_notes
+  )
 )
 
 saveRDS(processed, here(rdsfiles, "processed-se.rds"))

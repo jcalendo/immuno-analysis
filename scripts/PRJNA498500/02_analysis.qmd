@@ -20,10 +20,11 @@ Changes versus `01_analysis.qmd`:
 
 - Counts are aggregated to genes and TE subfamilies with `rmskProfiler::aggregateCounts()` after
   the same exonic/UTR TE filter used in 01.
-- All 29 samples are kept by default. The two neoadjuvant samples dropped in 01 (GSM3447011,
-  GSM3447019) sit behind `drop_outliers <- FALSE`. Salmon mapping rates do not single them out
-  (42.5% and 47.8%, while samples mapping at 24.6-38.9% were kept in 01), and the paper analysed
-  all 14 vs 15. voom sample weights are used to down-weight poor-quality libraries instead.
+- All 29 samples are kept by default. The two neoadjuvant samples dropped in earlier versions of
+  01 (GSM3447011, GSM3447019) sit behind `drop_outliers <- FALSE`. Salmon mapping rates do not
+  single them out (42.5% and 47.8%, while samples mapping at 24.6-38.9% were kept), and the paper
+  analysed all 14 vs 15. 01 now also keeps all 29. voom sample weights are used to down-weight
+  poor-quality libraries instead.
 - QC plots are drawn on all samples before the outlier toggle is applied, so they document any
   exclusion.
 - DE uses limma-voom (`voomLmFit(sample.weights = TRUE)`, `eBayes(robust = TRUE)`) instead of
@@ -375,7 +376,7 @@ png(
   units = "in",
   res = 300
 )
-par(mfrow = c(2, n_contrasts))
+par(mfrow = c(2, n_contrasts), mar = c(6, 4, 3, 1))
 for (nm in names(results)) {
   df <- subset(results[[nm]], feature_type == "gene")
   plot_volcano2(df, fdr = 0.1, lab = "label", label_sig = TRUE, main = titles[[nm]])
@@ -394,7 +395,7 @@ png(
   units = "in",
   res = 300
 )
-par(mfrow = c(2, n_contrasts))
+par(mfrow = c(2, n_contrasts), mar = c(6, 4, 3, 1))
 for (nm in names(results)) {
   df <- subset(results[[nm]], feature_type == "TE")
   plot_volcano2(df, fdr = 0.1, main = titles[[nm]])

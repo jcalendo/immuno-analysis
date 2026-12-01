@@ -9,7 +9,8 @@ expression with limma-voom.
 
 ## Design notes
 
-Changes from `01_analysis.qmd`, based on the design audit of the run table, GEO and the publication
+Changes from the original `01_analysis.qmd` (01 has since been updated to use the same sample set and
+models, at transcript / TE-locus level with edgeR QL), based on the design audit of the run table, GEO and the publication
 (Zappasodi et al. 2021, *Nature* 591:652, GSE165278):
 
 - **Unpaired, between-patient contrast.** The 7 pre-ipilimumab and 15 post-ipilimumab biopsies come
@@ -30,7 +31,7 @@ Changes from `01_analysis.qmd`, based on the design audit of the run table, GEO 
   weeks) is joined from that file for annotation; it is not modelled. Pre: 2 benefit / 5 no benefit.
 - **This is the MSKCC Snyder/Chiappinelli ipilimumab cohort**, so it is not independent of
   Chiappinelli et al. 2015 (the ERV "viral defense" paper) or Nathanson et al. 2017.
-- **Biosite.** In 01, `~group + biosite` made the empty string `""` a hidden reference level. GEO
+- **Biosite.** In the original 01, `~group + biosite` made the empty string `""` a hidden reference level. GEO
   calls these samples `biosite: unknown` (SRA blanked it), so `""` is recoded to `"unknown"` with
   cutaneous as the reference. All 3 unknown samples are post-treatment, so in a model with biosite
   they carry no information for the group contrast. The primary model is `~group`; `~group + biosite`

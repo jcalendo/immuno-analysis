@@ -32,7 +32,7 @@
 | GEO GSMs | 29 (GSM3447008-GSM3447036) | GEO |
 | SRA runs | 29 (one run per GSM) | run table |
 | Local `samples.csv` / `se.rds` | 29 / 29 columns, same order | local; prior audit |
-| Used in `01_analysis.qmd` | 27 (12 neo / 15 adj): GSM3447011 and GSM3447019 dropped | local |
+| Used in `01_analysis.qmd` | 29 (14 neo / 15 adj); earlier versions dropped GSM3447011 and GSM3447019 | local |
 | Used in `02_analysis.qmd` | 29 by default (`drop_outliers <- FALSE`) | local |
 
 - **Tissue**: GEO says "mRNA from fresh surgical samples". The paper says RNA came from tumor sections stored in AllProtect (Qiagen) at surgery (Methods "RNA isolation", stated for the NanoString work). Not FFPE. FFPE was used only for immunoSEQ and IF.
@@ -72,7 +72,7 @@ Patient number from the GEO title. Mapping rate from local Salmon output. "01 st
 | GSM3447008 | SRR8112646 | 3 | resection, on-treatment | neoadjuvant | not reported | 62.6 | 58.8 | kept |
 | GSM3447009 | SRR8112647 | 4 | resection, on-treatment | neoadjuvant | not reported | 68.5 | 54.8 | kept |
 | GSM3447010 | SRR8112648 | 5 | resection, on-treatment | neoadjuvant | not reported | 60.2 | 50.0 | kept |
-| GSM3447011 | SRR8112649 | 6 | resection, on-treatment | neoadjuvant | not reported | 87.4 | 42.5 | **dropped (01)** |
+| GSM3447011 | SRR8112649 | 6 | resection, on-treatment | neoadjuvant | not reported | 87.4 | 42.5 | kept (dropped in earlier 01) |
 | GSM3447012 | SRR8112650 | 8 | resection, on-treatment | neoadjuvant | not reported | 93.1 | 57.1 | kept |
 | GSM3447013 | SRR8112651 | 12 | resection, on-treatment | neoadjuvant | not reported | 77.9 | 57.7 | kept |
 | GSM3447014 | SRR8112652 | 16 | resection, on-treatment | neoadjuvant | not reported | 74.1 | 53.7 | kept |
@@ -80,7 +80,7 @@ Patient number from the GEO title. Mapping rate from local Salmon output. "01 st
 | GSM3447016 | SRR8112654 | 23 | resection, on-treatment | neoadjuvant | not reported | 74.7 | 57.4 | kept |
 | GSM3447017 | SRR8112655 | 25 | resection, on-treatment | neoadjuvant | not reported | 78.4 | 63.4 | kept |
 | GSM3447018 | SRR8112656 | 26 | resection, on-treatment | neoadjuvant | not reported | 74.2 | 52.4 | kept |
-| GSM3447019 | SRR8112657 | 27 | resection, on-treatment | neoadjuvant | not reported | 66.2 | 47.8 | **dropped (01)** |
+| GSM3447019 | SRR8112657 | 27 | resection, on-treatment | neoadjuvant | not reported | 66.2 | 47.8 | kept (dropped in earlier 01) |
 | GSM3447020 | SRR8112658 | 28 | resection, on-treatment | neoadjuvant | not reported | 63.9 | 33.3 | kept |
 | GSM3447021 | SRR8112659 | 33 | resection, on-treatment | neoadjuvant | not reported | 93.2 | 30.8 | kept |
 | GSM3447022 | SRR8112660 | 2 | resection, PD-1-naive | adjuvant | not reported | 60.8 | 41.9 | kept |
@@ -104,7 +104,7 @@ Read pairs = run table Bases / AvgSpotLen. GSM order is not monotonic in patient
 ## Known caveats
 
 - **No response variable.** The only usable contrast is neoadjuvant (on-treatment) vs adjuvant (naive). It confounds drug exposure with arm and cannot be pooled as R vs NR in a meta-analysis (prior audit, confirmed by verifier).
-- **Ad hoc exclusions in 01.** GSM3447011 (Pt6) and GSM3447019 (Pt27), both neoadjuvant, were dropped "by library density and boxplots". The paper does not exclude them (it analyzes 14 vs 15). Salmon QC does not single them out either: 42.5% and 47.8% mapped, while five retained samples map worse (24.6-38.9%). The 01 QC figures were made after the drop, so they cannot show the reason (verifier). 02 keeps all 29 by default.
+- **Ad hoc exclusions in earlier 01 (resolved).** GSM3447011 (Pt6) and GSM3447019 (Pt27), both neoadjuvant, were dropped "by library density and boxplots". The paper does not exclude them (it analyzes 14 vs 15). Salmon QC does not single them out either: 42.5% and 47.8% mapped, while five retained samples map worse (24.6-38.9%). The old 01 QC figures were made after the drop, so they cannot show the reason (verifier). 02 keeps all 29 by default, and 01 now keeps all 29 too (`~group`, low-mapping samples flagged in `colData`).
 - **One evaluable neoadjuvant tumor is missing from RNA-seq**: 15 evaluable vs 14 sequenced. The reason is not reported. GEO patient IDs skip 1, 7, 9, 13, 18 and 32. Six missing IDs are consistent with the 5 tissue-excluded patients plus this 1.
 - **Low, variable mapping rates** (24.6-66.7%). These are relevant for TE quantification, where intronic/intergenic background varies by sample. Consider quality weights or a sensitivity analysis.
 - **Confounders not available per sample.** MGMT methylation was notably higher in the adjuvant arm (69% vs 38%; Table 1), though reported as not significant. Steroid use and IDH status are also not per sample. Table 1 sex counts do not sum consistently (Female 9 + 11 = 20, but the total says 19) (paper, Table 1).
