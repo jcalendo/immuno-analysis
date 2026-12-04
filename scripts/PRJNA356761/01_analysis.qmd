@@ -43,8 +43,9 @@ The sample set and the design logic follow `02_analysis.qmd` (see its "Design no
 - **logcounts** in the saved object are TMM log-CPMs with `prior_ipi` removed by
   `limma::removeBatchEffect()`, protecting the visit x response groups.
 - **Instrument** ("Illumina Genome Analyzer") is a placeholder and is not used as a batch.
-- 9 of the 109 GEO runs were never downloaded, so the local Pre set (n = 44) is not the
-  paper's n = 45 set.
+- All 109 GEO runs are used. The 9 runs that were missing until 2026-12 (SRR5088813-SRR5088821)
+  were added from `data/00_fastq/PRJNA356761_extra`. The local Pre set (n = 48) is still not
+  the paper's n = 45 set: the paper drops Pt27/48/52/67 Pre and keeps Pt3; here Pt3 is dropped.
 
 ## Set up
 
@@ -75,7 +76,7 @@ design_notes <- c(
   "On - Pre change summarised for benefit (PRCR + SD, equal-weight average) vs no benefit (PD), as in the paper.",
   "logcounts = TMM logCPM with prior_ipi removed by removeBatchEffect (design ~0 + visit x response group).",
   "Instrument field is a placeholder ('Illumina Genome Analyzer'); not used as a batch variable.",
-  "Pre set (n = 44) is NOT the paper's n = 45 set: 9 GEO runs (SRR5088813-SRR5088821) were never downloaded."
+  "All 109 GEO runs used (SRR5088813-SRR5088821 added 2026-12). Pre set (n = 48) is NOT the paper's n = 45 set (paper drops Pt27/48/52/67 Pre and keeps Pt3; Pt3 dropped here)."
 )
 ```
 
@@ -144,7 +145,7 @@ se$patient_visit <- paste(se$patient, se$visit, sep = "_")
 se$prior_ipi <- factor(sub("-", "_", se$prior_ipi), levels = c("Ipi_N", "Ipi_P"))
 
 stopifnot(
-  ncol(se) == 96,
+  ncol(se) == 103,
   !anyNA(se$prior_ipi),
   !anyNA(se$response),
   !anyNA(se$visit),
@@ -191,12 +192,12 @@ y$samples$group <- factor(
 y$samples$patient <- factor(y$samples$patient)
 
 stopifnot(
-  ncol(y) == 95,
+  ncol(y) == 102,
   !anyDuplicated(y$samples$patient_visit),
   !anyNA(y$samples$group),
   identical(
     as.vector(table(y$samples$group)),
-    c(21L, 14L, 9L, 23L, 16L, 12L)
+    c(23L, 16L, 9L, 24L, 18L, 12L)
   )
 )
 table(y$samples$visit, y$samples$response)

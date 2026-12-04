@@ -1,0 +1,78 @@
+date	scope	project	file	bytes	reason
+2026-12-01	project	PRJNA564119	*		excluded: targeted Oncomine panel, no TE signal
+2026-12-01	project	PRJNA578152	*		excluded: QuantSeq 3' FFPE, n = 6
+2026-12-01	file	PRJNA564119	download.sh	1328	excluded: targeted Oncomine panel, no TE signal
+2026-12-01	file	PRJNA564119	metadata.txt	4784	excluded: targeted Oncomine panel, no TE signal
+2026-12-01	file	PRJNA564119	SRR10075161_GSM4063821_N06_Homo_sapiens_RNA-Seq.fastq.gz	246152852	excluded: targeted Oncomine panel, no TE signal
+2026-12-01	file	PRJNA564119	SRR10075160_GSM4063820_N05_Homo_sapiens_RNA-Seq.fastq.gz	204373496	excluded: targeted Oncomine panel, no TE signal
+2026-12-01	file	PRJNA564119	SRR10075163_GSM4063823_N10_Homo_sapiens_RNA-Seq.fastq.gz	155777067	excluded: targeted Oncomine panel, no TE signal
+2026-12-01	file	PRJNA564119	SRR10075162_GSM4063822_N08_Homo_sapiens_RNA-Seq.fastq.gz	148370738	excluded: targeted Oncomine panel, no TE signal
+2026-12-01	file	PRJNA564119	SRR10075156_GSM4063816_D06_Homo_sapiens_RNA-Seq.fastq.gz	183801532	excluded: targeted Oncomine panel, no TE signal
+2026-12-01	file	PRJNA564119	SRR10075157_GSM4063817_D07_Homo_sapiens_RNA-Seq.fastq.gz	91115423	excluded: targeted Oncomine panel, no TE signal
+2026-12-01	file	PRJNA564119	SRR10075154_GSM4063814_D01_Homo_sapiens_RNA-Seq.fastq.gz	245367136	excluded: targeted Oncomine panel, no TE signal
+2026-12-01	file	PRJNA564119	SRR10075155_GSM4063815_D03_Homo_sapiens_RNA-Seq.fastq.gz	126922098	excluded: targeted Oncomine panel, no TE signal
+2026-12-01	file	PRJNA578152	download.sh	932	excluded: QuantSeq 3' FFPE, n = 6
+2026-12-01	file	PRJNA578152	metadata.txt	3255	excluded: QuantSeq 3' FFPE, n = 6
+2026-12-01	file	PRJNA578152	SRR10302657_GSM4128049_33138749_Homo_sapiens_RNA-Seq.fastq.gz	609143439	excluded: QuantSeq 3' FFPE, n = 6
+2026-12-01	file	PRJNA578152	SRR10302660_GSM4128052_33133522_Homo_sapiens_RNA-Seq.fastq.gz	789599490	excluded: QuantSeq 3' FFPE, n = 6
+2026-12-01	file	PRJNA578152	SRR10302659_GSM4128051_33131615_Homo_sapiens_RNA-Seq.fastq.gz	678969441	excluded: QuantSeq 3' FFPE, n = 6
+2026-12-01	file	PRJNA578152	SRR10302662_GSM4128054_33137518_Homo_sapiens_RNA-Seq.fastq.gz	812112148	excluded: QuantSeq 3' FFPE, n = 6
+2026-12-01	file	PRJNA578152	SRR10302658_GSM4128050_33131808_Homo_sapiens_RNA-Seq.fastq.gz	767986853	excluded: QuantSeq 3' FFPE, n = 6
+2026-12-01	file	PRJNA578152	SRR10302661_GSM4128053_33131598_Homo_sapiens_RNA-Seq.fastq.gz	745535870	excluded: QuantSeq 3' FFPE, n = 6
+2026-12-01	file	PRJNA753518	SRR15409681_GSM5512432_PD1-001-KH_exome_normal_Homo_sapiens_OTHER_1.fastq.gz	5763121260	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409681_GSM5512432_PD1-001-KH_exome_normal_Homo_sapiens_OTHER_2.fastq.gz	6383461147	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409682_GSM5512433_PD1-001-KH_exome_tumor_Homo_sapiens_OTHER_1.fastq.gz	8715847848	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409682_GSM5512433_PD1-001-KH_exome_tumor_Homo_sapiens_OTHER_2.fastq.gz	9493951063	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409684_GSM5512435_PD1-003-TF2_exome_normal_Homo_sapiens_OTHER_1.fastq.gz	4869765136	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409684_GSM5512435_PD1-003-TF2_exome_normal_Homo_sapiens_OTHER_2.fastq.gz	5307621409	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409685_GSM5512436_PD1-003-TF2_exome_tumor_Homo_sapiens_OTHER_1.fastq.gz	7660480311	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409685_GSM5512436_PD1-003-TF2_exome_tumor_Homo_sapiens_OTHER_2.fastq.gz	8154800462	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409687_GSM5512438_PD1-019-WC_exome_normal_Homo_sapiens_OTHER_1.fastq.gz	6767666427	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409687_GSM5512438_PD1-019-WC_exome_normal_Homo_sapiens_OTHER_2.fastq.gz	7449006576	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409688_GSM5512439_PD1-019-WC_exome_tumor_Homo_sapiens_OTHER_1.fastq.gz	17527209982	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409688_GSM5512439_PD1-019-WC_exome_tumor_Homo_sapiens_OTHER_2.fastq.gz	19004805409	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409689_GSM5512441_PD1-020-JS_exome_normal_Homo_sapiens_OTHER_1.fastq.gz	6067484671	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409689_GSM5512441_PD1-020-JS_exome_normal_Homo_sapiens_OTHER_2.fastq.gz	6582819639	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409690_GSM5512442_PD1-020-JS_exome_tumor_Homo_sapiens_OTHER_1.fastq.gz	10446358923	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409690_GSM5512442_PD1-020-JS_exome_tumor_Homo_sapiens_OTHER_2.fastq.gz	11274561214	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409693_GSM5512447_PD1-004-SS_exome_normal_Homo_sapiens_OTHER_1.fastq.gz	6048178078	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409693_GSM5512447_PD1-004-SS_exome_normal_Homo_sapiens_OTHER_2.fastq.gz	6674842838	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409694_GSM5512448_PD1-004-SS_exome_tumor_Homo_sapiens_OTHER_1.fastq.gz	7548875781	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409694_GSM5512448_PD1-004-SS_exome_tumor_Homo_sapiens_OTHER_2.fastq.gz	8068760033	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409696_GSM5512450_PD1-005-ET_exome_normal_Homo_sapiens_OTHER_1.fastq.gz	5361847602	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409696_GSM5512450_PD1-005-ET_exome_normal_Homo_sapiens_OTHER_2.fastq.gz	5968569040	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409697_GSM5512451_PD1-005-ET_exome_tumor_Homo_sapiens_OTHER_1.fastq.gz	8711336064	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409697_GSM5512451_PD1-005-ET_exome_tumor_Homo_sapiens_OTHER_2.fastq.gz	9482239974	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409699_GSM5512453_PD1-011-MD_exome_normal_Homo_sapiens_OTHER_1.fastq.gz	6474404984	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409699_GSM5512453_PD1-011-MD_exome_normal_Homo_sapiens_OTHER_2.fastq.gz	7271138528	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409700_GSM5512454_PD1-011-MD_exome_tumor_Homo_sapiens_OTHER_1.fastq.gz	4842023370	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409700_GSM5512454_PD1-011-MD_exome_tumor_Homo_sapiens_OTHER_2.fastq.gz	5186698569	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409702_GSM5512456_PD1-017-JH_exome_normal_Homo_sapiens_OTHER_1.fastq.gz	5896081825	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409702_GSM5512456_PD1-017-JH_exome_normal_Homo_sapiens_OTHER_2.fastq.gz	6610939084	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409703_GSM5512457_PD1-017-JH_exome_tumor_Homo_sapiens_OTHER_1.fastq.gz	11282000251	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409703_GSM5512457_PD1-017-JH_exome_tumor_Homo_sapiens_OTHER_2.fastq.gz	12134385634	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409705_GSM5512459_PD1-032-AR_exome_normal_Homo_sapiens_OTHER_1.fastq.gz	7112892512	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409705_GSM5512459_PD1-032-AR_exome_normal_Homo_sapiens_OTHER_2.fastq.gz	7769225455	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409706_GSM5512460_PD1-032-AR_exome_tumor_Homo_sapiens_OTHER_1.fastq.gz	3139689386	WES run, not RNA-seq
+2026-12-01	file	PRJNA753518	SRR15409706_GSM5512460_PD1-032-AR_exome_tumor_Homo_sapiens_OTHER_2.fastq.gz	3308458440	WES run, not RNA-seq
+2026-12-01	file	PRJNA476140	SRR7344546_GSM3190466_148-6-5-14_S9_Homo_sapiens_RNA-Seq.fastq.gz	105513845	fasterq-dump orphan reads
+2026-12-01	file	PRJNA476140	SRR7344547_GSM3190467_208-10-22-14_S12_Homo_sapiens_RNA-Seq.fastq.gz	105482065	fasterq-dump orphan reads
+2026-12-01	file	PRJNA476140	SRR7344548_GSM3190468_208-3-11-15_S13_Homo_sapiens_RNA-Seq.fastq.gz	98195920	fasterq-dump orphan reads
+2026-12-01	file	PRJNA476140	SRR7344549_GSM3190469_208-5-13-15_S14_Homo_sapiens_RNA-Seq.fastq.gz	86108294	fasterq-dump orphan reads
+2026-12-01	file	PRJNA476140	SRR7344550_GSM3190470_208-9-10-14_S11_Homo_sapiens_RNA-Seq.fastq.gz	107579806	fasterq-dump orphan reads
+2026-12-01	file	PRJNA476140	SRR7344553_GSM3190473_39-10-31-14_S17_Homo_sapiens_RNA-Seq.fastq.gz	190633626	fasterq-dump orphan reads
+2026-12-01	file	PRJNA476140	SRR7344554_GSM3190474_39-3-31-14_S15_Homo_sapiens_RNA-Seq.fastq.gz	178186778	fasterq-dump orphan reads
+2026-12-01	file	PRJNA476140	SRR7344555_GSM3190475_39-8-25-14_S16_Homo_sapiens_RNA-Seq.fastq.gz	182475460	fasterq-dump orphan reads
+2026-12-01	file	PRJNA476140	SRR7344556_GSM3190476_42-10-17-14_S3_Homo_sapiens_RNA-Seq.fastq.gz	99417951	fasterq-dump orphan reads
+2026-12-01	file	PRJNA476140	SRR7344557_GSM3190477_42-11-24-14_S4_Homo_sapiens_RNA-Seq.fastq.gz	94442170	fasterq-dump orphan reads
+2026-12-01	file	PRJNA476140	SRR7344558_GSM3190478_42-12-30-14_S5_Homo_sapiens_RNA-Seq.fastq.gz	96724268	fasterq-dump orphan reads
+2026-12-01	file	PRJNA476140	SRR7344561_GSM3190481_62-10-2-13_S6_Homo_sapiens_RNA-Seq.fastq.gz	94492529	fasterq-dump orphan reads
+2026-12-01	file	PRJNA476140	SRR7344562_GSM3190482_62-5-27-14_S7_Homo_sapiens_RNA-Seq.fastq.gz	100488308	fasterq-dump orphan reads
+2026-12-01	file	PRJNA476140	SRR7344563_GSM3190483_62-7-8-14_S8_Homo_sapiens_RNA-Seq.fastq.gz	119598695	fasterq-dump orphan reads
+2026-12-01	file	PRJNA356761	SRR5088813_GSM2420259_Pt1_Pre_AD101148-6_Homo_sapiens_RNA-Seq_1.fastq.gz	474159745	incomplete download, sample not in samples.csv
+2026-12-01	file	PRJNA356761	SRR5088814_GSM2420260_Pt1_On_AD174047-6_Homo_sapiens_RNA-Seq_1.fastq.gz	873567745	incomplete download, sample not in samples.csv
+2026-12-01	file	PRJNA356761	SRR5088815_GSM2420261_Pt2_Pre_AD101150-6_Homo_sapiens_RNA-Seq_1.fastq.gz	231342080	incomplete download, sample not in samples.csv
+2026-12-01	file	PRJNA356761	SRR5088815_GSM2420261_Pt2_Pre_AD101150-6_Homo_sapiens_RNA-Seq_2.fastq.gz	257163264	incomplete download, sample not in samples.csv
+2026-12-01	file	PRJNA356761	SRR5088816_GSM2420262_Pt2_On_AD174046-6_Homo_sapiens_RNA-Seq_1.fastq.gz	16519168	incomplete download, sample not in samples.csv
+2026-12-01	file	PRJNA356761	SRR5088816_GSM2420262_Pt2_On_AD174046-6_Homo_sapiens_RNA-Seq_2.fastq.gz	684455745	incomplete download, sample not in samples.csv
+2026-12-01	file	PRJNA356761	SRR5088818_GSM2420264_Pt23_Pre_AD313075-5_Homo_sapiens_RNA-Seq_2.fastq.gz	194375745	incomplete download, sample not in samples.csv

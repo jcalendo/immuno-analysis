@@ -1,0 +1,54 @@
+row,patient_id,treatment,biopsy_time_point,bor,pfs_days,os_days,resp_no_resp
+1,98,Nivolumab,PRE,PR,77,1982,Response
+2,98,Nivolumab,ON,PR,847,1898,Response
+3,200,Atezolizumab,PRE,PR,27,1328,Response
+4,200,Atezolizumab,ON,PR,1282,1300,Response
+5,530,Pembrolizumab,PRE,PR,176,977,Response
+6,530,Pembrolizumab,ON,PR,176,977,Response
+7,530,Pembrolizumab,ON,PR,176,977,Response
+8,42,Pembrolizumab,PRE,PD,48,163,No_Response
+9,42,Pembrolizumab,ON,PD,48,163,No_Response
+10,42,Pembrolizumab,ON,PD,48,163,No_Response
+11,42,Pembrolizumab,ON,PD,48,163,No_Response
+12,BI1,Pembrolizumab,PRE,PD,129,164,No_Response
+13,IPIPD1001,Ipilimumab + Nivolumab,PRE,PD,424,470,No_Response
+14,IPIPD1001,Ipilimumab + Nivolumab,ON,PD,424,470,No_Response
+15,IPIPD1001,Ipilimumab + Nivolumab,ON,PD,424,470,No_Response
+16,IPIPD1001,Ipilimumab + Nivolumab,ON,PD,424,470,No_Response
+17,IPIPD1001,Ipilimumab + Nivolumab,ON,PD,424,470,No_Response
+18,IPIPD1001,Ipilimumab + Nivolumab,ON,PD,424,470,No_Response
+19,IPIPD1001,Ipilimumab + Nivolumab,ON,PD,424,470,No_Response
+20,27,Nivolumab,PRE,PD,443,1022,No_Response
+21,27,Nivolumab,ON,PD,55,90,No_Response
+22,35,Pembrolizumab,PRE,PR,210,1443,Response
+23,39,Pembrolizumab,PRE,PD,72,333,No_Response
+24,39,Pembrolizumab,ON,PD,84,208,No_Response
+25,39,Pembrolizumab,ON,PD,84,208,No_Response
+26,39,Pembrolizumab,ON,PD,84,208,No_Response
+27,39,Pembrolizumab,ON,PD,84,208,No_Response
+28,39,Pembrolizumab,ON,PD,84,208,No_Response
+29,39,Pembrolizumab,ON,PD,84,208,No_Response
+30,99,Nivolumab,ON,PD,279,492,No_Response
+31,148,Nivolumab,ON,PD,106,420,No_Response
+32,148,Nivolumab,ON,PD,106,420,No_Response
+33,208,Pembrolizumab,PRE,PD,155,521,No_Response
+34,208,Pembrolizumab,PRE,PD,155,521,No_Response
+35,208,Pembrolizumab,ON,PD,155,521,No_Response
+36,253,Atezolizumab,PRE,PD,132,635,No_Response
+37,253,Atezolizumab,ON,PD,132,635,No_Response
+38,409,Ipilimumab + Nivolumab,PRE,CR,724,1388,Response
+39,62,Pembrolizumab,PRE,PD,194,892,No_Response
+40,62,Pembrolizumab,ON,PD,178,660,No_Response
+41,62,Pembrolizumab,ON,PD,178,660,No_Response
+42,148,Nivolumab,PRE,PD,106,420,No_Response
+43,148,Nivolumab,ON,PD,106,420,No_Response
+44,51,Atezolizumab,ON,SD,415,2321,No_Response
+45,51,Atezolizumab,ON,SD,415,2321,No_Response
+46,98,Nivolumab,PRE,PR,77,1982,Response
+47,98,Nivolumab,ON,PR,847,1898,Response
+48,272,Pembrolizumab,PRE,PD,81,1726,No_Response
+49,272,Pembrolizumab,PRE,PD,81,1726,No_Response
+50,422,Ipilimumab + Nivolumab,PRE,PR,1335,1441,Response
+51,422,Ipilimumab + Nivolumab,ON,PR,1335,1441,Response
+52,PDL002,Atezolizumab,PRE,PD,136,296,No_Response
+53,PDL002,Atezolizumab,ON,PD,136,296,No_Response

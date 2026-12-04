@@ -1,0 +1,435 @@
+---
+title: PRJNA706446 Analysis
+format: html
+author: Gennaro Calendo
+---
+
+Transcript (ENST) and individual TE-locus differential expression with `edgeR` quasi-likelihood
+tests
+
+## Design notes
+
+The sample set and the design logic follow `02_analysis.qmd` (see its "Design notes" and
+`README.md` in this folder). This script works at the transcript + TE-locus level and uses `edgeR`
+(`glmQLFit()` / `glmQLFTest()`, `robust = TRUE`) instead of limma-voom.
+
+- **Metadata** (patient, visit, day, response, GEO batch, platform) come from the GEO series
+  matrix (`doc/PRJNA706446_geo_characteristics.csv`). FFPE vs frozen is parsed from the sample
+  title (`_FFPE_`; = GEO batch 1, patients 200 and 530, all responders).
+- **One biopsy per patient per visit:** all Pre biopsies plus the earliest On biopsy of each
+  patient. Dropped: GSM5133922 (530, day 207), GSM5133926-GSM5133930 (IPIPD1001, days 434/439)
+  and GSM5133939 (51, day 589).
+- **Final n = 20 (13 patients):** Pre NR 5 / R 5; On NR 7 / R 3. Paired patients: R 3 (200, 530,
+  98), NR 4 (IPIPD1001, 27, 253, PDL002).
+- **Platform** (NextSeq 500, GEO batches 1-3, vs HiSeq 2000, batches 4-5) is the only batch term:
+  GEO batch 1 is all R and batch 2 all NR.
+- **Patient handling.** 02 blocks on patient with `duplicateCorrelation()`. `edgeR` has no random
+  effects, and a fixed patient factor absorbs every patient-level term (response, platform,
+  preservation), so the closest valid `edgeR` equivalent is three fits:
+  1. **Pre** (predictive): Pre samples only (one per patient), `~ 0 + response + platform`.
+     Contrast R - NR.
+  2. **On** (the paper's primary question; descriptive): On samples only (one per patient),
+     `~ 0 + response + platform`. Contrast R - NR. On-treatment biopsies already reflect
+     regression, so this is an association, not a prediction.
+  3. **Change** (paired): all 20 samples, `~ patient + On_NR + On_R`, where each
+     `On_<response>` column is 1 for the On biopsy of a patient with that response. The change is
+     estimated only from the 7 patients with both biopsies. Contrasts: On - Pre within R, within
+     NR, and the difference.
+- **FFPE sensitivity.** The Pre and On fits are repeated with `preservation` added
+  (`~ 0 + response + platform + preservation`); results carry the suffix `_ffpeAdj`. FFPE occurs
+  only in responders, so these contrasts rest on the frozen responders (Pre: 3; On: patient 98
+  only).
+- **logcounts** in the saved object are TMM log-CPMs with platform removed by
+  `limma::removeBatchEffect()`, protecting the visit x response groups.
+- Response labels are as deposited in GEO (patient 51, SD with PFS 415 days, is NR; patient 148 is
+  NR here but R in GSE115821). Agents are pooled.
+
+## Set up
+
+```{r}
+suppressPackageStartupMessages(library(coriell))
+suppressPackageStartupMessages(library(here))
+suppressPackageStartupMessages(library(data.table))
+suppressPackageStartupMessages(library(SummarizedExperiment))
+suppressPackageStartupMessages(library(edgeR))
+
+datafiles <- here("results", "PRJNA706446", "data-files", "01")
+figures <- here("results", "PRJNA706446", "figures", "01")
+rdsfiles <- here("results", "PRJNA706446", "rds-files", "01")
+
+invisible(sapply(c(datafiles, figures, rdsfiles), dir.create, showWarnings = F, recursive = T))
+
+design_notes <- c(
+  "Same sample set and design logic as 02_analysis.qmd; edgeR QL (robust = TRUE) on transcripts + individual TE loci.",
+  "Patient, visit, day, response, GEO batch and platform from the GEO series matrix; FFPE from the sample title (_FFPE_ = GEO batch 1, patients 200 and 530).",
+  "All Pre biopsies kept; only the earliest On biopsy per patient kept. Dropped GSM5133922, GSM5133926-30, GSM5133939.",
+  "Final n = 20 (13 patients): Pre NR 5 / R 5; On NR 7 / R 3. Paired patients: R 3, NR 4.",
+  "02 blocks on patient with duplicateCorrelation; edgeR has no random effects, so three fits are used instead.",
+  "Pre fit: Pre samples only, ~0 + response + platform (predictive).",
+  "On fit: On samples only, ~0 + response + platform (the paper's primary question; descriptive association).",
+  "Change fit: all samples, ~patient + On_NR + On_R (patient as fixed block); platform and preservation absorbed by patient.",
+  "FFPE sensitivity: Pre and On fits repeated with + preservation (suffix _ffpeAdj); FFPE occurs only in responders.",
+  "logcounts = TMM logCPM with platform removed by removeBatchEffect (design ~0 + visit x response group).",
+  "Response labels as deposited in GEO (51 SD/PFS 415 d = NR; 148 NR here, R in GSE115821). Agents pooled.",
+  "GSM5133944 (148, title _S10) is labelled HiSeq 2000 but is probably from the Auslander NextSeq run; platform kept as in GEO."
+)
+```
+
+## Read in `rmskProfiler` counts
+
+```{r}
+se <- readRDS(here("data", "PRJNA706446", "03_rmskProfiler", "se.rds"))
+rowData(se)$Ranges <- NULL
+```
+
+## Read in metadata and align with SE
+
+All clinical fields are in the GEO series matrix. Patient comes from the GEO `description`
+("MGH Patient <id>"); FFPE vs frozen is only in the sample title.
+
+```{r}
+metadata <- fread(here("doc", "PRJNA706446_geo_characteristics.csv"))
+metadata <- janitor::clean_names(metadata)
+
+metadata[, `:=`(
+  patient = sub("^MGH Patient ", "", description),
+  visit = fcase(ch_treatment_state == "PRE", "Pre", ch_treatment_state == "ON", "On"),
+  response = ch_response_immune_checkpoint_blockade_therapy,
+  day = as.integer(ch_timepoint_days),
+  antibody = ch_antibody,
+  age = as.integer(ch_age_at_the_baseline),
+  geo_batch = factor(ch_batch),
+  platform = fcase(platform_id == "GPL18573", "NextSeq", platform_id == "GPL11154", "HiSeq"),
+  preservation = fifelse(grepl("_FFPE_", title), "FFPE", "frozen")
+)]
+
+stopifnot(
+  !anyDuplicated(metadata$gsm),
+  all(colnames(se) %chin% metadata$gsm),
+  !anyNA(metadata$visit),
+  !anyNA(metadata$platform),
+  all(metadata$response %chin% c("R", "NR")),
+  identical(metadata[preservation == "FFPE", sort(unique(as.character(geo_batch)))], "1")
+)
+```
+
+Align with SE object and add as object metadata
+
+```{r}
+setDF(metadata, rownames = metadata$gsm)
+metadata <- metadata[colnames(se), ]
+stopifnot(identical(rownames(metadata), colnames(se)))
+colData(se) <- cbind(colData(se), metadata)
+```
+
+## Keep the Pre biopsy and the earliest On biopsy of each patient
+
+```{r}
+# Day of each patient's earliest On biopsy (Inf for patients without one)
+first_on_day <- ave(
+  ifelse(se$visit == "On", se$day, NA),
+  se$patient,
+  FUN = function(x) suppressWarnings(min(x, na.rm = TRUE))
+)
+se$first_on <- se$visit == "On" & se$day == first_on_day
+
+se <- se[, se$visit == "Pre" | se$first_on]
+se$response <- factor(se$response, levels = c("NR", "R"))
+se$visit <- factor(se$visit, levels = c("Pre", "On"))
+se$platform <- factor(se$platform, levels = c("NextSeq", "HiSeq"))
+se$preservation <- factor(se$preservation, levels = c("frozen", "FFPE"))
+se$patient_visit <- paste(se$patient, se$visit, sep = "_")
+
+stopifnot(
+  ncol(se) == 20,
+  !anyDuplicated(se$patient_visit),
+  !any(c("GSM5133922", "GSM5133926", "GSM5133927", "GSM5133928", "GSM5133929", "GSM5133930", "GSM5133939") %chin% colnames(se)),
+  !anyNA(se$response),
+  !anyNA(se$visit),
+  !anyNA(se$patient)
+)
+table(se$visit, se$response)
+```
+
+## Remove any TEs within exons
+
+```{r}
+# Select hash IDs in exons to drop
+drop_te <- subset(
+  rowData(se),
+  !is.na(Hash) &
+    (hasUnstrandedExonic == TRUE | hasUnstranded3UTR == TRUE | hasUnstranded5UTR == TRUE),
+  select = "Hash",
+  drop = TRUE
+)
+
+se <- se[!rownames(se) %chin% drop_te, ]
+```
+
+## `edgeR` pipeline
+
+### Create DGEList
+
+```{r}
+y <- SE2DGEList(se)
+stopifnot(
+  identical(colnames(y), colnames(se)),
+  identical(as.character(y$samples$patient), as.character(se$patient))
+)
+
+y$samples$group <- factor(
+  paste(y$samples$visit, y$samples$response, sep = "_"),
+  levels = c("Pre_NR", "Pre_R", "On_NR", "On_R")
+)
+y$samples$patient <- factor(y$samples$patient)
+
+stopifnot(
+  ncol(y) == 20,
+  !anyNA(y$samples$group),
+  identical(as.vector(table(y$samples$group)), c(5L, 5L, 7L, 3L))
+)
+table(y$samples$visit, y$samples$response)
+```
+
+### Filter for expression
+
+```{r}
+keep <- filterByExpr(y, group = y$samples$group)
+y <- y[keep, , keep.lib.sizes = FALSE]
+```
+
+### Compute TMM scaling factors
+
+```{r}
+y <- normLibSizes(y)
+```
+
+Show the MDS plot of the normalized counts.
+
+```{r}
+png(here(figures, "mds.png"), width = 20, height = 5, units = "in", res = 300)
+par(mfrow = c(1, 4))
+for (v in c("response", "visit", "platform", "preservation")) {
+  f <- y$samples[[v]]
+  plotMDS(y, col = as.integer(f), pch = 19, main = paste("By", v))
+  legend("bottomleft", legend = levels(f), col = palette()[seq_along(levels(f))], pch = 19)
+}
+dev.off()
+```
+
+Show QC plots
+
+```{r}
+lcpm <- cpm(y, log = TRUE)
+
+png(here(figures, "rle-boxplot.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_boxplot2(lcpm, metadata = y$samples, fill_by = "response", rle = TRUE, las = 2)
+dev.off()
+
+png(here(figures, "lib-density.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_density2(lcpm, metadata = y$samples, col_by = "response")
+dev.off()
+```
+
+### Platform-corrected logCPMs
+
+Remove the platform effect from the logCPMs while protecting the visit x response groups. These
+are the `logcounts` saved for the meta-analysis. The DE models below use the raw counts with
+`platform` as a covariate instead.
+
+```{r}
+design0 <- model.matrix(~ 0 + group, data = y$samples)
+stopifnot(identical(rownames(design0), colnames(lcpm)))
+lcpm.c <- limma::removeBatchEffect(lcpm, batch = y$samples$platform, design = design0)
+
+png(here(figures, "mds-corrected.png"), width = 10, height = 5, units = "in", res = 300)
+par(mfrow = c(1, 2))
+for (v in c("response", "visit")) {
+  f <- y$samples[[v]]
+  plotMDS(lcpm.c, col = as.integer(f), pch = 19, main = paste("By", v, "(platform removed)"))
+  legend("bottomleft", legend = levels(f), col = palette()[seq_along(levels(f))], pch = 19)
+}
+dev.off()
+```
+
+### Perform DE testing
+
+Three `edgeR` QL fits (see Design notes), plus FFPE-adjusted versions of the Pre and On fits.
+Response, platform and preservation are patient-level, so they cannot be estimated alongside a
+fixed patient factor. The between-patient response contrasts are therefore fit within each visit
+(one sample per patient), and the within-patient On - Pre change is fit with patient as a fixed
+blocking factor.
+
+```{r}
+# Pre and On fits: one sample per patient, ~0 + response + <covariates>
+fit_visit <- function(v, covariates = "platform") {
+  yv <- y[, y$samples$visit == v]
+  stopifnot(!anyDuplicated(as.character(yv$samples$patient)))
+  f <- reformulate(c("0", "response", covariates))
+  d <- model.matrix(f, data = yv$samples)
+  colnames(d) <- sub("^response", "", colnames(d))
+  stopifnot(identical(rownames(d), colnames(yv)), limma::is.fullrank(d), nrow(d) > ncol(d))
+  list(y = yv, design = d)
+}
+
+pre <- fit_visit("Pre")
+on <- fit_visit("On")
+pre_ffpe <- fit_visit("Pre", c("platform", "preservation"))
+on_ffpe <- fit_visit("On", c("platform", "preservation"))
+
+cm_visit <- makeContrasts(r_vs_nr = R - NR, levels = pre$design)
+cm_visit_ffpe <- makeContrasts(r_vs_nr = R - NR, levels = pre_ffpe$design)
+stopifnot(
+  identical(colnames(pre$design), colnames(on$design)),
+  identical(colnames(pre_ffpe$design), colnames(on_ffpe$design))
+)
+
+fit_pre <- glmQLFit(pre$y, design = pre$design, robust = TRUE)
+fit_on <- glmQLFit(on$y, design = on$design, robust = TRUE)
+fit_pre_ffpe <- glmQLFit(pre_ffpe$y, design = pre_ffpe$design, robust = TRUE)
+fit_on_ffpe <- glmQLFit(on_ffpe$y, design = on_ffpe$design, robust = TRUE)
+
+# Change fit: patient as a fixed block, On effect per response group
+design_chg <- model.matrix(~patient, data = y$samples)
+colnames(design_chg)[1] <- "Intercept"
+for (r in levels(y$samples$response)) {
+  design_chg <- cbind(
+    design_chg,
+    as.integer(y$samples$visit == "On" & y$samples$response == r)
+  )
+  colnames(design_chg)[ncol(design_chg)] <- paste0("On_", r)
+}
+
+# Every On_<response> effect must be supported by at least one patient with both visits
+paired <- names(which(table(y$samples$patient) == 2))
+stopifnot(
+  identical(rownames(design_chg), colnames(y)),
+  limma::is.fullrank(design_chg),
+  nrow(design_chg) > ncol(design_chg),
+  identical(as.vector(table(y$samples$response[y$samples$visit == "On" & y$samples$patient %in% paired])), c(4L, 3L))
+)
+
+cm_chg <- makeContrasts(
+  on_vs_pre_r = On_R,
+  on_vs_pre_nr = On_NR,
+  r_vs_nr_change = On_R - On_NR,
+  levels = design_chg
+)
+
+fit_chg <- glmQLFit(y, design = design_chg, robust = TRUE)
+
+c(
+  pre = fit_pre$df.residual[1],
+  on = fit_on$df.residual[1],
+  pre_ffpe = fit_pre_ffpe$df.residual[1],
+  on_ffpe = fit_on_ffpe$df.residual[1],
+  change = fit_chg$df.residual[1]
+)
+
+# Combine all results into a list of data.frames
+results <- list(
+  "Pre_R_vs_NR" = edger_to_df(glmQLFTest(fit_pre, contrast = cm_visit[, "r_vs_nr"])),
+  "On_R_vs_NR" = edger_to_df(glmQLFTest(fit_on, contrast = cm_visit[, "r_vs_nr"])),
+  "OnVsPre_R" = edger_to_df(glmQLFTest(fit_chg, contrast = cm_chg[, "on_vs_pre_r"])),
+  "OnVsPre_NR" = edger_to_df(glmQLFTest(fit_chg, contrast = cm_chg[, "on_vs_pre_nr"])),
+  "R_vs_NR_Change" = edger_to_df(glmQLFTest(fit_chg, contrast = cm_chg[, "r_vs_nr_change"])),
+  "Pre_R_vs_NR_ffpeAdj" = edger_to_df(glmQLFTest(fit_pre_ffpe, contrast = cm_visit_ffpe[, "r_vs_nr"])),
+  "On_R_vs_NR_ffpeAdj" = edger_to_df(glmQLFTest(fit_on_ffpe, contrast = cm_visit_ffpe[, "r_vs_nr"]))
+)
+```
+
+Show differential expression plots. One figure per contrast set (response, change), split into
+transcripts and TE loci.
+
+```{r}
+contrast_sets <- list(
+  response = c(
+    "Pre_R_vs_NR" = "R vs NR (Pre)",
+    "On_R_vs_NR" = "R vs NR (On)",
+    "Pre_R_vs_NR_ffpeAdj" = "R vs NR (Pre, FFPE adj.)",
+    "On_R_vs_NR_ffpeAdj" = "R vs NR (On, FFPE adj.)"
+  ),
+  change = c(
+    "OnVsPre_R" = "On vs Pre (R)",
+    "OnVsPre_NR" = "On vs Pre (NR)",
+    "R_vs_NR_Change" = "R vs NR (On - Pre change)"
+  )
+)
+
+feature_sets <- list(
+  tx = list(is_tx = TRUE, x_axis_limits = c(-10, 10)),
+  te = list(is_tx = FALSE, x_axis_limits = c(-6, 6))
+)
+
+for (set_name in names(contrast_sets)) {
+  titles <- contrast_sets[[set_name]]
+
+  for (ft in names(feature_sets)) {
+    opts <- feature_sets[[ft]]
+    dfs <- lapply(names(titles), function(nm) {
+      df <- results[[nm]]
+      df[(df$feature_id %like% "^ENST") == opts$is_tx, ]
+    })
+
+    png(
+      here(figures, paste0("differential-expression_", set_name, "_", ft, ".png")),
+      width = 6 * length(titles),
+      height = 10,
+      units = "in",
+      res = 300
+    )
+    par(mfrow = c(2, length(titles)), mar = c(6, 4, 3, 1))
+    for (i in seq_along(titles)) {
+      coriell::plot_volcano2(
+        dfs[[i]],
+        fdr = 0.05,
+        x_axis_limits = opts$x_axis_limits,
+        main = titles[[i]]
+      )
+    }
+    for (i in seq_along(titles)) {
+      coriell::plot_md2(
+        dfs[[i]],
+        fdr = 0.05,
+        y_axis_limits = opts$x_axis_limits,
+        main = titles[[i]]
+      )
+    }
+    dev.off()
+  }
+}
+```
+
+## Save the final SE object for meta-analysis
+
+`logcounts` are the platform-corrected logCPMs. `fit`, `design` and `contrasts` are lists with
+one entry per fit (`pre`, `on`, `pre_ffpe`, `on_ffpe`, `change`).
+
+```{r}
+processed <- SummarizedExperiment(
+  assays = list(counts = y$counts, logcounts = lcpm.c),
+  colData = y$samples,
+  rowData = y$genes,
+  metadata = list(
+    results = results,
+    fit = list(pre = fit_pre, on = fit_on, pre_ffpe = fit_pre_ffpe, on_ffpe = fit_on_ffpe, change = fit_chg),
+    design = list(
+      pre = pre$design,
+      on = on$design,
+      pre_ffpe = pre_ffpe$design,
+      on_ffpe = on_ffpe$design,
+      change = design_chg
+    ),
+    contrasts = list(
+      pre = cm_visit,
+      on = cm_visit,
+      pre_ffpe = cm_visit_ffpe,
+      on_ffpe = cm_visit_ffpe,
+      change = cm_chg
+    ),
+    design_notes = design_notes
+  )
+)
+
+saveRDS(processed, here(rdsfiles, "processed-se.rds"))
+```

@@ -1,0 +1,593 @@
+---
+title: PRJNA923698 Gene / TE Subfamily Analysis
+format: html
+author: Gennaro Calendo
+---
+
+Aggregate `rmskProfiler` counts to genes and TE subfamilies and test for differential expression
+by response with limma-voom
+
+## Design notes
+
+These decisions are shared with `01_analysis.qmd` (see `README.md` and `doc/design-audit.md`). 01 is
+the edgeR transcript / TE-locus analysis of the same sample sets and contrasts.
+
+- **Cohort = CheckMate 064 only.** Campbell et al. (Cancer Cell 2023, PMID 37037616) deposited
+  RNA-seq from CheckMate 064 (sequential nivolumab -> ipilimumab or the reverse, NCT01783938) and
+  CheckMate 067. The 33 CheckMate 067 libraries were made with the Illumina TruSeq RNA Exome kit
+  (exome capture; "Hybrid Selection" in ENA), which removes most intronic/intergenic TE reads, so
+  they were excluded from `samples.csv`. All 55 remaining libraries are CheckMate 064, Illumina
+  Stranded mRNA (poly-A, whole transcriptome).
+- **Metadata** come from the BioSample attributes (`doc/PRJNA923698_biosample.csv`, which still
+  lists the 067 samples; they are filtered out here). These agree sample-for-sample with the
+  authors' harmonized table (github.com/ParkerICI/MORRISON-1-public). All patients are
+  anti-CTLA-4 / anti-PD-1 naive.
+- **Primary analysis = pre-treatment biopsies only, one per patient (n = 42).** No patient has
+  more than one pre-treatment library (checked below). The `*-pre` biopsy is the baseline biopsy
+  taken before the first drug (the trial collected biopsies at baseline and week 13; Weber et al.
+  Lancet Oncol 2016).
+- **Response.** `bor` is RECIST best overall response to the whole sequential regimen (both
+  induction agents plus nivolumab maintenance), which is how CheckMate 064 reported BOR; it is not
+  the response to the first agent alone. Campbell et al. do not define it further. There is no CR
+  in this set, so the `CRPR` group contains only PR; the name is kept so results line up with the
+  other cohorts. Groups: PD 22 / SD 6 / CRPR 14, with SD kept as its own group as in PRJNA356761.
+  A secondary two-level fit compares clinical benefit (PR + SD) with PD. Campbell et al. excluded
+  SD and compared CR/PR with PD.
+- **Treatment arm is a covariate** (`arm`: CTLA4_to_PD1 23, PD1_to_CTLA4 19). Response rates
+  differ by arm (PR 5/23 vs 9/19), as in the trial.
+- **Melanoma subtype.** 8 pre-treatment samples are not cutaneous (uveal 4, mucosal 3, acral 1),
+  and all but one mucosal are PD or SD. A **cutaneous-only sensitivity fit** (n = 34) is run;
+  subtype is not modelled in the primary fit.
+- **On/post-treatment samples are descriptive only.** 13 libraries (10 `*-on`, 3 `*-post`) come
+  from 11 patients who all have a pre sample. Every one of them is PD or SD, so no response
+  contrast is possible. A within-patient fit (`~ patient + visit`, patient fixed) gives On - Pre
+  and Post - Pre changes in non-responders. "On" pools 7 biopsies taken on ipilimumab and 3 on
+  nivolumab (week 13, after the first agent); "post" timing is not described in the paper.
+- **logcounts** saved for the meta-analysis are TMM logCPMs of the primary set, without batch
+  removal (no technical batch variable; arm is biology).
+- Campbell et al. also re-analysed CheckMate 038 (= PRJNA356761 in this project), but none of
+  those samples are in PRJNA923698, so there is no sample overlap with other cohorts. (Their Gide
+  et al. cohort, PRJEB23709, was excluded from this project as a capture library.)
+
+## Set up
+
+```{r}
+suppressPackageStartupMessages(library(coriell))
+suppressPackageStartupMessages(library(here))
+suppressPackageStartupMessages(library(data.table))
+suppressPackageStartupMessages(library(SummarizedExperiment))
+suppressPackageStartupMessages(library(edgeR))
+suppressPackageStartupMessages(library(rmskProfiler))
+
+datafiles <- here("results", "PRJNA923698", "data-files", "02")
+figures <- here("results", "PRJNA923698", "figures", "02")
+rdsfiles <- here("results", "PRJNA923698", "rds-files", "02")
+
+invisible(sapply(c(datafiles, figures, rdsfiles), dir.create, showWarnings = F, recursive = T))
+
+cache_dir <- "/mnt/data/references/GRCh38/rmskProfiler/resources"
+
+# Convert limma results to a data.frame with edgeR-style column names
+limma_to_df <- function(fit, coef) {
+  tt <- limma::topTable(fit, coef = coef, number = Inf, sort.by = "none")
+  tt$feature_id <- rownames(tt)
+  data.table::setnames(
+    tt,
+    c("AveExpr", "P.Value", "adj.P.Val"),
+    c("logCPM", "PValue", "FDR"),
+    skip_absent = TRUE
+  )
+  tt$label <- data.table::fcoalesce(as.character(tt$gene_name), tt$feature_id)
+  tt[, c("feature_id", setdiff(names(tt), "feature_id"))]
+}
+
+design_notes <- c(
+  "Campbell et al. 2023 (Cancer Cell, PMID 37037616): CheckMate 064 only (sequential nivolumab/ipilimumab, Illumina Stranded mRNA); all patients ICI-naive.",
+  "The 33 CheckMate 067 libraries (TruSeq RNA Exome capture) were excluded from samples.csv: capture depletes non-exonic TE reads.",
+  "Metadata from BioSample attributes (doc/PRJNA923698_biosample.csv, filtered to CheckMate 064); identical to the authors' harmonized table (ParkerICI/MORRISON-1-public).",
+  "Primary set: pre-treatment biopsies only, one per patient (n = 42): PD 22 / SD 6 / CRPR 14. No CR in this set; CRPR = PR only (name kept for cross-cohort consistency).",
+  "BOR is RECIST best overall response to the whole sequential regimen (both induction agents plus nivolumab maintenance).",
+  "Primary model: voomLmFit(~0 + response + arm, sample.weights = TRUE) + eBayes(robust = TRUE); contrasts CRPR - PD, CRPR - SD, SD - PD. arm = CTLA4_to_PD1 (23) / PD1_to_CTLA4 (19).",
+  "Secondary: benefit (PR + SD, n = 20) vs PD (n = 22), ~0 + benefit + arm.",
+  "Sensitivity: cutaneous only (n = 34: PD 16 / SD 5 / CRPR 13), CRPR - PD.",
+  "On/post samples (13 libraries, 11 patients, all PD/SD) are descriptive only: ~patient + visit (fixed patient), On - Pre and Post - Pre. On pools 7 ipilimumab-first and 3 nivolumab-first week-13 biopsies.",
+  "logcounts = TMM logCPM of the primary set, no batch removal.",
+  "Aggregated overdispersion was estimated from all loci before the exonic/UTR TE filter; DGEListFromTximeta(divide = TRUE) uses it as an approximation."
+)
+```
+
+## Read in `rmskProfiler` counts
+
+Keep the `Ranges` column. `aggregateCounts()` needs it.
+
+```{r}
+se <- readRDS(here("data", "PRJNA923698", "03_rmskProfiler", "se.rds"))
+```
+
+## Read in metadata and align with SE
+
+The BioSample attributes carry patient (`isolate`), trial, treatment arm, timepoint, BOR, subtype,
+sex and age. `colnames(se)` are BioSample accessions (`samples.csv` `sample`). The table still
+lists the excluded CheckMate 067 (exome-capture) samples, so it is filtered to CheckMate 064.
+
+```{r}
+metadata <- fread(here("doc", "PRJNA923698_biosample.csv"))
+metadata <- janitor::clean_names(metadata)
+metadata <- metadata[cohort == "CheckMate 064"]
+
+metadata[, `:=`(
+  patient = isolate,
+  visit = sub("^.*-(pre|on|post)$", "\\1", timepoint),
+  arm = gsub("-", "_", treatment),
+  response = fifelse(bor %chin% c("CR", "PR"), "CRPR", bor)
+)]
+
+stopifnot(
+  nrow(metadata) == 55,
+  !anyDuplicated(metadata$biosample),
+  all(metadata$visit %chin% c("pre", "on", "post")),
+  all(metadata$bor %chin% c("PR", "SD", "PD")),
+  all(metadata$prior == "naive")
+)
+```
+
+Align with SE object and add as object metadata
+
+```{r}
+setDF(metadata, rownames = metadata$biosample)
+stopifnot(all(colnames(se) %in% rownames(metadata)))
+metadata <- metadata[colnames(se), ]
+
+stopifnot(
+  identical(rownames(metadata), colnames(se)),
+  ncol(se) == 55,
+  !anyNA(metadata$response),
+  !anyNA(metadata$patient),
+  !anyNA(metadata$arm)
+)
+
+colData(se) <- cbind(colData(se), metadata)
+```
+
+## Define factors and check the sample sets
+
+```{r}
+se$response <- factor(se$response, levels = c("PD", "SD", "CRPR"))
+se$benefit <- factor(
+  fifelse(se$response == "PD", "NoBenefit", "Benefit"),
+  levels = c("NoBenefit", "Benefit")
+)
+se$visit <- factor(se$visit, levels = c("pre", "on", "post"))
+se$arm <- factor(se$arm, levels = c("CTLA4_to_PD1", "PD1_to_CTLA4"))
+se$cutaneous <- se$subtype == "cutaneous"
+
+pre <- se$visit == "pre"
+
+# One pre-treatment library per patient, every on/post patient has a pre library
+stopifnot(
+  sum(pre) == 42,
+  !anyDuplicated(se$patient[pre]),
+  all(se$patient[!pre] %in% se$patient[pre]),
+  identical(as.vector(table(se$response[pre])), c(22L, 6L, 14L)),
+  identical(as.vector(table(se$arm[pre])), c(23L, 19L)),
+  identical(as.vector(table(se$visit)), c(42L, 10L, 3L)),
+  all(se$response[!pre] %in% c("PD", "SD"))
+)
+
+table(se$response[pre], se$arm[pre])
+table(se$subtype[pre], se$response[pre])
+```
+
+## Remove any TEs within exons
+
+```{r}
+# Select hash IDs in exons to drop
+drop_te <- subset(
+  rowData(se),
+  !is.na(Hash) &
+    (hasUnstrandedExonic == TRUE | hasUnstranded3UTR == TRUE | hasUnstranded5UTR == TRUE),
+  select = "Hash",
+  drop = TRUE
+)
+
+se <- se[!rownames(se) %chin% drop_te, ]
+```
+
+## Aggregate to genes and TE subfamilies
+
+All 55 libraries are aggregated together. The sample sets are split after the DGEList is made.
+
+```{r}
+agg <- aggregateCounts(
+  se,
+  species = "Hs",
+  te_level = "subfamily",
+  counts_from_abundance = "no",
+  cache = cache_dir
+)
+rowData(agg)$feature_type <- ifelse(grepl("^ENSG", rownames(agg)), "gene", "TE")
+
+rm(se)
+invisible(gc())
+```
+
+## limma-voom pipeline
+
+### Create DGEList
+
+`DGEListFromTximeta()` divides the counts by the aggregated overdispersion and sets
+`offset.prior` from the length assay. The aggregated overdispersion was estimated from all loci,
+so after the exonic/UTR TE filter it is an approximation.
+
+```{r}
+stopifnot("Overdispersion" %in% colnames(rowData(agg)))
+
+# DGEListFromTximeta() does not carry colData by itself, so pass it as `samples`
+y_all <- DGEListFromTximeta(agg, samples = as.data.frame(colData(agg)), divide = TRUE)
+stopifnot(
+  identical(colnames(y_all), colnames(agg)),
+  identical(rownames(y_all$samples), colnames(y_all)),
+  !is.null(y_all$offset.prior)
+)
+
+# Subset samples, then filter for expression within the subset and compute TMM factors
+prep_dge <- function(y, keep_cols, group) {
+  y <- y[, keep_cols]
+  y$samples <- droplevels(y$samples)
+  keep <- filterByExpr(y, group = y$samples[[group]])
+  y <- y[keep, , keep.lib.sizes = FALSE]
+  normLibSizes(y)
+}
+```
+
+### Primary set: pre-treatment, one sample per patient
+
+```{r}
+y <- prep_dge(y_all, y_all$samples$visit == "pre", group = "response")
+y <- y[, order(y$samples$response)]
+y$samples$group <- y$samples$response
+
+stopifnot(
+  ncol(y) == 42,
+  !anyDuplicated(y$samples$patient),
+  !anyNA(y$samples$group),
+  identical(as.vector(table(y$samples$group)), c(22L, 6L, 14L))
+)
+table(y$samples$response, y$samples$arm)
+```
+
+### QC
+
+Library sizes
+
+```{r}
+png(here(figures, "lib-sizes.png"), width = 12, height = 5, units = "in", res = 300)
+par(mar = c(7, 4, 2, 1))
+barplot(
+  y$samples$lib.size / 1e6,
+  names.arg = colnames(y),
+  col = as.integer(y$samples$response),
+  las = 2,
+  cex.names = 0.5,
+  ylab = "Library size (millions)",
+  main = "Library Sizes"
+)
+legend("topright", legend = levels(y$samples$response), fill = palette()[seq_along(levels(y$samples$response))])
+dev.off()
+```
+
+Show the MDS plot of the normalized counts.
+
+```{r}
+lcpm <- cpm(y, log = TRUE)
+
+png(here(figures, "mds.png"), width = 12, height = 5, units = "in", res = 300)
+par(mfrow = c(1, 2))
+plotMDS(lcpm, col = as.integer(y$samples$response), pch = 19, main = "By Response")
+legend(
+  "bottomleft",
+  legend = levels(y$samples$response),
+  col = palette()[seq_along(levels(y$samples$response))],
+  pch = 19
+)
+plotMDS(lcpm, col = as.integer(y$samples$arm), pch = 19, main = "By Arm")
+legend(
+  "bottomleft",
+  legend = levels(y$samples$arm),
+  col = palette()[seq_along(levels(y$samples$arm))],
+  pch = 19
+)
+dev.off()
+```
+
+Do the other variables contribute to the variation?
+
+```{r}
+y$samples$age_group <- cut(y$samples$age, breaks = c(0, 50, 65, Inf), labels = c("<50", "50-65", ">65"))
+
+mds_vars <- c(
+  "Response" = "response",
+  "Arm" = "arm",
+  "Subtype" = "subtype",
+  "Sex" = "sex",
+  "Age" = "age_group"
+)
+
+png(here(figures, "mds-covariates.png"), width = 12, height = 8, units = "in", res = 300)
+par(mfrow = c(2, 3))
+for (i in seq_along(mds_vars)) {
+  f <- factor(y$samples[[mds_vars[i]]])
+  plotMDS(
+    lcpm,
+    col = as.integer(f),
+    pch = 19,
+    main = paste("By", names(mds_vars)[i])
+  )
+  legend("topright", legend = levels(f), col = palette()[seq_along(levels(f))], pch = 19)
+}
+dev.off()
+```
+
+Show QC plots
+
+```{r}
+png(here(figures, "rle-boxplot.png"), width = 12, height = 6, units = "in", res = 300)
+coriell::plot_boxplot2(lcpm, metadata = y$samples, fill_by = "response", rle = TRUE, las = 2)
+dev.off()
+
+png(here(figures, "lib-density.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_density2(lcpm, metadata = y$samples, col_by = "response")
+dev.off()
+```
+
+MDS of all 55 libraries (pre, on and post), to see where the on/post biopsies fall.
+
+```{r}
+y_mds <- prep_dge(y_all, rep(TRUE, ncol(y_all)), group = "visit")
+
+png(here(figures, "mds-all-samples.png"), width = 12, height = 5, units = "in", res = 300)
+par(mfrow = c(1, 2))
+for (v in c("visit", "arm")) {
+  f <- y_mds$samples[[v]]
+  plotMDS(y_mds, col = as.integer(f), pch = 19, main = paste("All Samples By", v))
+  legend("bottomleft", legend = levels(f), col = palette()[seq_along(levels(f))], pch = 19)
+}
+dev.off()
+```
+
+### Perform DE testing
+
+Primary fit: cell-means model on response, adjusted for treatment arm. One sample per patient, so
+no blocking is needed.
+
+```{r}
+design <- model.matrix(~ 0 + group + arm, data = y$samples)
+colnames(design) <- sub("^group", "", colnames(design))
+stopifnot(identical(rownames(design), colnames(y)), limma::is.fullrank(design))
+
+cm <- makeContrasts(
+  pre_crpr_vs_pd = CRPR - PD,
+  pre_crpr_vs_sd = CRPR - SD,
+  pre_sd_vs_pd = SD - PD,
+  levels = design
+)
+
+fit <- voomLmFit(y, design = design, sample.weights = TRUE)
+fit2 <- contrasts.fit(fit, cm)
+fit2 <- limma::eBayes(fit2, robust = TRUE)
+```
+
+Secondary fit: clinical benefit (PR + SD) vs PD, same samples and covariate.
+
+```{r}
+design_b <- model.matrix(~ 0 + benefit + arm, data = y$samples)
+colnames(design_b) <- sub("^benefit", "", colnames(design_b))
+stopifnot(identical(rownames(design_b), colnames(y)), limma::is.fullrank(design_b))
+stopifnot(identical(as.vector(table(y$samples$benefit)), c(22L, 20L)))
+
+cm_b <- makeContrasts(pre_benefit_vs_nobenefit = Benefit - NoBenefit, levels = design_b)
+
+fit_b <- voomLmFit(y, design = design_b, sample.weights = TRUE)
+fit_b2 <- limma::eBayes(contrasts.fit(fit_b, cm_b), robust = TRUE)
+```
+
+Sensitivity fit: cutaneous melanoma only. The subset is re-filtered for expression.
+
+```{r}
+y_cut <- prep_dge(y_all, y_all$samples$visit == "pre" & y_all$samples$cutaneous, group = "response")
+
+stopifnot(
+  ncol(y_cut) == 34,
+  identical(as.vector(table(y_cut$samples$response)), c(16L, 5L, 13L))
+)
+
+design_cut <- model.matrix(~ 0 + response + arm, data = y_cut$samples)
+colnames(design_cut) <- sub("^response", "", colnames(design_cut))
+stopifnot(identical(rownames(design_cut), colnames(y_cut)), limma::is.fullrank(design_cut))
+
+cm_cut <- makeContrasts(pre_crpr_vs_pd = CRPR - PD, levels = design_cut)
+
+fit_cut <- voomLmFit(y_cut, design = design_cut, sample.weights = TRUE)
+fit_cut2 <- limma::eBayes(contrasts.fit(fit_cut, cm_cut), robust = TRUE)
+```
+
+Descriptive within-patient change: the 11 patients with an on- and/or post-treatment biopsy (all
+PD or SD). Patient is a fixed blocking factor, so only within-patient differences contribute.
+
+```{r}
+multi <- names(which(table(y_all$samples$patient) > 1))
+y_chg <- prep_dge(y_all, y_all$samples$patient %in% multi, group = "visit")
+y_chg$samples$patient <- factor(y_chg$samples$patient)
+
+stopifnot(
+  ncol(y_chg) == 24,
+  nlevels(y_chg$samples$patient) == 11,
+  identical(as.vector(table(y_chg$samples$visit)), c(11L, 10L, 3L)),
+  all(y_chg$samples$response %in% c("PD", "SD"))
+)
+
+design_chg <- model.matrix(~ patient + visit, data = y_chg$samples)
+stopifnot(
+  identical(rownames(design_chg), colnames(y_chg)),
+  limma::is.fullrank(design_chg),
+  nrow(design_chg) > ncol(design_chg)
+)
+
+fit_chg <- voomLmFit(y_chg, design = design_chg, sample.weights = TRUE)
+fit_chg2 <- limma::eBayes(fit_chg, robust = TRUE)
+
+# Combine all results into a list of data.frames
+results <- list(
+  "Pre_CRPR_vs_PD" = limma_to_df(fit2, "pre_crpr_vs_pd"),
+  "Pre_CRPR_vs_SD" = limma_to_df(fit2, "pre_crpr_vs_sd"),
+  "Pre_SD_vs_PD" = limma_to_df(fit2, "pre_sd_vs_pd"),
+  "Pre_Benefit_vs_NoBenefit" = limma_to_df(fit_b2, "pre_benefit_vs_nobenefit"),
+  "Pre_CRPR_vs_PD_Cutaneous" = limma_to_df(fit_cut2, "pre_crpr_vs_pd"),
+  "OnVsPre_NonResponders" = limma_to_df(fit_chg2, "visiton"),
+  "PostVsPre_NonResponders" = limma_to_df(fit_chg2, "visitpost")
+)
+
+lapply(results, \(x) table(x$feature_type, x$FDR < 0.1))
+```
+
+Show the voom sample weights. Low weights flag poor-quality samples.
+
+```{r}
+png(here(figures, "voom-sample-weights.png"), width = 12, height = 5, units = "in", res = 300)
+par(mar = c(7, 4, 2, 1))
+barplot(
+  fit$targets$sample.weight,
+  names.arg = colnames(y),
+  col = as.integer(y$samples$group),
+  las = 2,
+  cex.names = 0.5,
+  ylab = "Sample weight",
+  main = "voom Sample Weights (~0 + response + arm)"
+)
+abline(h = 1, lty = 2)
+legend("topright", legend = levels(y$samples$group), fill = palette()[seq_along(levels(y$samples$group))], cex = 0.7)
+dev.off()
+```
+
+Show differential expression plots. One figure per contrast set (primary, secondary/sensitivity,
+on/post change), split by feature type.
+
+```{r}
+contrast_sets <- list(
+  pre = c(
+    "Pre_CRPR_vs_PD" = "CRPR vs PD (Pre)",
+    "Pre_CRPR_vs_SD" = "CRPR vs SD (Pre)",
+    "Pre_SD_vs_PD" = "SD vs PD (Pre)"
+  ),
+  sensitivity = c(
+    "Pre_Benefit_vs_NoBenefit" = "Benefit vs PD (Pre)",
+    "Pre_CRPR_vs_PD_Cutaneous" = "CRPR vs PD (Pre, cutaneous)"
+  ),
+  change = c(
+    "OnVsPre_NonResponders" = "On vs Pre (PD/SD)",
+    "PostVsPre_NonResponders" = "Post vs Pre (PD/SD)"
+  )
+)
+
+feature_sets <- list(
+  gene = list(
+    file = "gene",
+    x_axis_limits = c(-10, 10),
+    y_axis_limits = c(0, 12),
+    label_sig = TRUE,
+    lab = "label"
+  ),
+  TE = list(
+    file = "te-subfamily",
+    x_axis_limits = c(-6, 6),
+    y_axis_limits = c(0, 6),
+    label_sig = FALSE,
+    lab = NULL
+  )
+)
+
+for (set_name in names(contrast_sets)) {
+  titles <- contrast_sets[[set_name]]
+
+  for (ft in names(feature_sets)) {
+    opts <- feature_sets[[ft]]
+    dfs <- lapply(names(titles), function(nm) {
+      df <- results[[nm]]
+      df[df$feature_type == ft, ]
+    })
+
+    png(
+      here(figures, paste0("differential-expression_", set_name, "_", opts$file, ".png")),
+      width = 6 * length(titles),
+      height = 10,
+      units = "in",
+      res = 300
+    )
+    par(mfrow = c(2, length(titles)))
+    for (i in seq_along(titles)) {
+      coriell::plot_volcano2(
+        dfs[[i]],
+        lab = opts$lab,
+        fdr = 0.1,
+        label_sig = opts$label_sig,
+        x_axis_limits = opts$x_axis_limits,
+        y_axis_limits = opts$y_axis_limits,
+        main = titles[[i]]
+      )
+    }
+    for (i in seq_along(titles)) {
+      coriell::plot_md2(
+        dfs[[i]],
+        lab = opts$lab,
+        fdr = 0.1,
+        label_sig = opts$label_sig,
+        y_axis_limits = opts$x_axis_limits,
+        main = titles[[i]]
+      )
+    }
+    dev.off()
+  }
+}
+```
+
+## Save the final SE object for meta-analysis
+
+The assays are the primary pre-treatment set (n = 42). `fit`, `design` and `contrasts` are lists
+with one entry per fit.
+
+```{r}
+stopifnot(
+  identical(colnames(lcpm), colnames(y)),
+  identical(rownames(lcpm), rownames(y))
+)
+
+processed <- SummarizedExperiment(
+  assays = list(counts = y$counts, logcounts = lcpm),
+  colData = y$samples,
+  rowData = y$genes,
+  metadata = list(
+    results = results,
+    fit = list(
+      primary = fit2,
+      benefit = fit_b2,
+      cutaneous = fit_cut2,
+      change = fit_chg2
+    ),
+    design = list(
+      primary = design,
+      benefit = design_b,
+      cutaneous = design_cut,
+      change = design_chg
+    ),
+    contrasts = list(
+      primary = cm,
+      benefit = cm_b,
+      cutaneous = cm_cut,
+      change = c("visiton", "visitpost")
+    ),
+    design_notes = design_notes
+  )
+)
+
+saveRDS(processed, here(rdsfiles, "processed-se.rds"))
+```

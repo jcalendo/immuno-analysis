@@ -1,0 +1,557 @@
+---
+title: PRJNA706446 Gene / TE Subfamily Analysis
+format: html
+author: Gennaro Calendo
+---
+
+Aggregate `rmskProfiler` counts to genes and TE subfamilies and test for differential expression
+with limma-voom
+
+## Design notes
+
+These decisions are shared with `01_analysis.qmd` (see `README.md` in this folder). 01 is the edgeR
+transcript / TE-locus analysis; because edgeR has no random effects it replaces the patient
+blocking below with separate Pre and On fits plus a patient-fixed-effect change fit (see 01's
+Design notes).
+
+- **Cohort.** GSE168204 (Du et al., Nat Commun 2021) is the newly sequenced part of the authors'
+  "MGH cohort": 27 libraries from 13 metastatic melanoma patients treated with anti-PD-1,
+  anti-PD-L1 or anti-PD-1 + anti-CTLA-4. The rest of that cohort is GSE115821 (PRJNA476140,
+  Auslander 2018). **Patient 148 is in both deposits** (different biopsies); see the README.
+- **Patient, visit, day, response, batch and platform come from the GEO series matrix**
+  (`doc/PRJNA706446_geo_characteristics.csv`). Patient is the GEO `description`
+  ("MGH Patient <id>"). FFPE vs frozen is only encoded in the sample title (`_FFPE_`); the 5 FFPE
+  libraries (patients 200 and 530) are exactly GEO batch 1.
+- **One biopsy per patient per visit.** All Pre biopsies are kept (one per patient). For On, only
+  the **earliest on-treatment biopsy** of each patient is kept. Dropped: GSM5133922 (530, day 207),
+  GSM5133926-GSM5133930 (IPIPD1001, days 434/439; 2 + 3 libraries taken on the same two days,
+  probably different lesions) and GSM5133939 (51, day 589). Otherwise patient IPIPD1001 alone
+  would supply 6 of 13 NR On samples. Final n = 20 from 13 patients: Pre NR 5 / R 5, On NR 7 /
+  R 3. Seven patients have both visits (R: 200, 530, 98; NR: IPIPD1001, 27, 253, PDL002).
+- **Model.** One cell-means model on `visit_response` with `platform` as a covariate and
+  `patient` as a blocking factor (`duplicateCorrelation` inside `voomLmFit`). Contrasts:
+  Pre R - NR, On R - NR, On - Pre within R and within NR, and the difference of the changes.
+- **On R vs NR is the paper's primary question, but it is not baseline prediction.** Du et al.
+  argue that on-treatment profiles predict response better than baseline ones. On-treatment
+  biopsies already reflect tumour regression and infiltration, so On R - NR is an association.
+  Pre R - NR (5 vs 5) is the only predictive contrast and is very small.
+- **Batch terms.** Every patient sits in one GEO batch, so all technical terms are
+  between-patient. GEO batch 1 (FFPE, patients 200/530) is all R and batch 2 (BI1, IPIPD1001) is
+  all NR, so the 5-level batch cannot be adjusted without discarding most of the response
+  contrast. Platform (batches 1-3 = NextSeq 500 / GPL18573 vs batches 4-5 = HiSeq 2000 /
+  GPL11154) is crossed with response in both visits, so it is the minimal non-confounded batch
+  term and is modelled.
+- **FFPE is confounded with response.** All FFPE libraries are R (2 of 5 Pre R, 2 of 3 On R). FFPE
+  changes intronic / degraded-RNA signal, which directly affects TE quantification. A
+  sensitivity fit adds `preservation` (FFPE vs frozen) to the design; its R - NR contrasts are
+  saved with the suffix `_ffpeAdj`. With FFPE adjusted, On R - NR effectively rests on one frozen
+  R biopsy (patient 98), so treat the On contrast as fragile either way.
+- **Response labels are GEO's.** Du et al. define R as CR/PR or SD with PFS > 180 days. Patient 51
+  is SD with PFS 415 days in Supplementary Data 1d but is labelled NR in GEO and in that table;
+  the label is kept as deposited. Patient 148 is NR here but R in GSE115821.
+- **Agents are pooled** (anti-PD-1 7, anti-PD-L1 4, anti-PD-1 + anti-CTLA-4 2 patients), as in
+  the paper. Agent is not modelled (too few patients per agent).
+
+Caveats that cannot be fixed here:
+
+- GSM5133944 (patient 148, `148-12-13-14_S10`) is labelled HiSeq 2000, but its title format,
+  variable read length (136 bp per pair on average vs 152 for every other library) and `S10`
+  index fill the gap in the Auslander NextSeq run (`_S3`-`_S9`, `_S11`-`_S17`), so it is probably
+  a NextSeq library. Check the fastq read headers after download.
+- Day 21 for patient 200's "PRE" biopsy disagrees with the title dates (it would be day -7).
+  Patient 27's Pre biopsy is 433 days before treatment; patient 99's On biopsy is at day 3;
+  patients 51 and 253 have their first On biopsy at day 342 and 602.
+
+## Set up
+
+```{r}
+suppressPackageStartupMessages(library(coriell))
+suppressPackageStartupMessages(library(here))
+suppressPackageStartupMessages(library(data.table))
+suppressPackageStartupMessages(library(SummarizedExperiment))
+suppressPackageStartupMessages(library(edgeR))
+suppressPackageStartupMessages(library(rmskProfiler))
+
+datafiles <- here("results", "PRJNA706446", "data-files", "02")
+figures <- here("results", "PRJNA706446", "figures", "02")
+rdsfiles <- here("results", "PRJNA706446", "rds-files", "02")
+
+invisible(sapply(c(datafiles, figures, rdsfiles), dir.create, showWarnings = F, recursive = T))
+
+cache_dir <- "/mnt/data/references/GRCh38/rmskProfiler/resources"
+
+# Convert limma results to a data.frame with edgeR-style column names
+limma_to_df <- function(fit, coef) {
+  tt <- limma::topTable(fit, coef = coef, number = Inf, sort.by = "none")
+  tt$feature_id <- rownames(tt)
+  data.table::setnames(
+    tt,
+    c("AveExpr", "P.Value", "adj.P.Val"),
+    c("logCPM", "PValue", "FDR"),
+    skip_absent = TRUE
+  )
+  tt$label <- data.table::fcoalesce(as.character(tt$gene_name), tt$feature_id)
+  tt[, c("feature_id", setdiff(names(tt), "feature_id"))]
+}
+
+design_notes <- c(
+  "GSE168204 = new part of the Du et al. 2021 MGH cohort (27 libraries, 13 patients); the rest is GSE115821 (PRJNA476140). Patient 148 is in both deposits (different biopsies).",
+  "Patient, visit, day, response, GEO batch and platform from the GEO series matrix; FFPE from the sample title (_FFPE_ = GEO batch 1, patients 200 and 530).",
+  "All Pre biopsies kept; only the earliest On biopsy per patient kept. Dropped GSM5133922 (530 d207), GSM5133926-30 (IPIPD1001 d434/d439), GSM5133939 (51 d589).",
+  "Final n = 20 (13 patients): Pre NR 5 / R 5; On NR 7 / R 3. Paired patients: R 3 (200, 530, 98), NR 4 (IPIPD1001, 27, 253, PDL002).",
+  "Model ~0 + visit_response + platform with patient blocking (duplicateCorrelation in voomLmFit); contrasts Pre R-NR, On R-NR, On-Pre within R and NR, and R vs NR change.",
+  "On R vs NR follows the paper's thesis (on-treatment signatures) but is an association, not baseline prediction.",
+  "GEO batch is patient-level; batch 1 is all R and batch 2 all NR, so only platform (NextSeq batches 1-3 vs HiSeq batches 4-5) is modelled.",
+  "FFPE (batch 1) is entirely R (Pre 2/5 R, On 2/3 R). Sensitivity fit adds preservation; R-NR contrasts saved with suffix _ffpeAdj. On R-NR with FFPE adjusted rests on one frozen R biopsy.",
+  "Response labels as deposited in GEO. Patient 51 (SD, PFS 415 d) is NR despite the paper's SD > 180 d = R rule; patient 148 is NR here but R in GSE115821.",
+  "Agents pooled (anti-PD-1, anti-PD-L1, anti-PD-1 + anti-CTLA-4), as in the paper; not modelled.",
+  "GSM5133944 (148, title _S10) is labelled HiSeq 2000 but is probably from the Auslander NextSeq run; platform kept as in GEO.",
+  "Aggregated overdispersion was estimated from all loci before the exonic/UTR TE filter; DGEListFromTximeta(divide = TRUE) uses it as an approximation."
+)
+```
+
+## Read in `rmskProfiler` counts
+
+Keep the `Ranges` column. `aggregateCounts()` needs it.
+
+```{r}
+se <- readRDS(here("data", "PRJNA706446", "03_rmskProfiler", "se.rds"))
+```
+
+## Read in metadata and align with SE
+
+All clinical fields are in the GEO series matrix. Patient comes from the GEO `description`
+("MGH Patient <id>"); FFPE vs frozen is only in the sample title.
+
+```{r}
+metadata <- fread(here("doc", "PRJNA706446_geo_characteristics.csv"))
+metadata <- janitor::clean_names(metadata)
+
+metadata[, `:=`(
+  patient = sub("^MGH Patient ", "", description),
+  visit = fcase(ch_treatment_state == "PRE", "Pre", ch_treatment_state == "ON", "On"),
+  response = ch_response_immune_checkpoint_blockade_therapy,
+  day = as.integer(ch_timepoint_days),
+  antibody = ch_antibody,
+  age = as.integer(ch_age_at_the_baseline),
+  geo_batch = factor(ch_batch),
+  platform = fcase(platform_id == "GPL18573", "NextSeq", platform_id == "GPL11154", "HiSeq"),
+  preservation = fifelse(grepl("_FFPE_", title), "FFPE", "frozen")
+)]
+
+stopifnot(
+  !anyDuplicated(metadata$gsm),
+  all(colnames(se) %chin% metadata$gsm),
+  !anyNA(metadata$visit),
+  !anyNA(metadata$platform),
+  all(metadata$response %chin% c("R", "NR")),
+  identical(metadata[preservation == "FFPE", sort(unique(as.character(geo_batch)))], "1")
+)
+```
+
+Align with SE object and add as object metadata
+
+```{r}
+setDF(metadata, rownames = metadata$gsm)
+metadata <- metadata[colnames(se), ]
+stopifnot(identical(rownames(metadata), colnames(se)))
+colData(se) <- cbind(colData(se), metadata)
+```
+
+## Keep the Pre biopsy and the earliest On biopsy of each patient
+
+Every patient has at most one Pre biopsy. Later On biopsies (530 day 207, IPIPD1001 days 434 and
+439, 51 day 589) are dropped so that each patient counts once per visit.
+
+```{r}
+# Day of each patient's earliest On biopsy (Inf for patients without one)
+first_on_day <- ave(
+  ifelse(se$visit == "On", se$day, NA),
+  se$patient,
+  FUN = function(x) suppressWarnings(min(x, na.rm = TRUE))
+)
+se$first_on <- se$visit == "On" & se$day == first_on_day
+
+se <- se[, se$visit == "Pre" | se$first_on]
+se$response <- factor(se$response, levels = c("NR", "R"))
+se$visit <- factor(se$visit, levels = c("Pre", "On"))
+se$platform <- factor(se$platform, levels = c("NextSeq", "HiSeq"))
+se$preservation <- factor(se$preservation, levels = c("frozen", "FFPE"))
+se$patient_visit <- paste(se$patient, se$visit, sep = "_")
+
+stopifnot(
+  ncol(se) == 20,
+  !anyDuplicated(se$patient_visit),
+  !any(c("GSM5133922", "GSM5133926", "GSM5133927", "GSM5133928", "GSM5133929", "GSM5133930", "GSM5133939") %chin% colnames(se)),
+  !anyNA(se$response),
+  !anyNA(se$visit),
+  !anyNA(se$patient)
+)
+table(se$visit, se$response)
+table(se$platform, se$response, se$visit)
+table(se$preservation, se$response, se$visit)
+```
+
+## Remove any TEs within exons
+
+```{r}
+# Select hash IDs in exons to drop
+drop_te <- subset(
+  rowData(se),
+  !is.na(Hash) &
+    (hasUnstrandedExonic == TRUE | hasUnstranded3UTR == TRUE | hasUnstranded5UTR == TRUE),
+  select = "Hash",
+  drop = TRUE
+)
+
+se <- se[!rownames(se) %chin% drop_te, ]
+```
+
+## Aggregate to genes and TE subfamilies
+
+```{r}
+agg <- aggregateCounts(
+  se,
+  species = "Hs",
+  te_level = "subfamily",
+  counts_from_abundance = "no",
+  cache = cache_dir
+)
+rowData(agg)$feature_type <- ifelse(grepl("^ENSG", rownames(agg)), "gene", "TE")
+```
+
+## `edgeR` / `limma` pipeline
+
+### Create DGEList
+
+`DGEListFromTximeta()` divides the counts by the aggregated overdispersion and sets
+`offset.prior` from the length assay. The aggregated overdispersion was estimated from all loci,
+so after the exonic/UTR TE filter it is an approximation.
+
+```{r}
+# DGEListFromTximeta() does not carry colData by itself, so pass it as `samples`
+y <- DGEListFromTximeta(agg, samples = as.data.frame(colData(agg)), divide = TRUE)
+stopifnot(
+  identical(colnames(y), colnames(se)),
+  identical(as.character(y$samples$patient), as.character(se$patient)),
+  !is.null(y$offset.prior)
+)
+
+y$samples$group <- factor(
+  paste(y$samples$visit, y$samples$response, sep = "_"),
+  levels = c("Pre_NR", "Pre_R", "On_NR", "On_R")
+)
+y$samples$patient <- factor(y$samples$patient)
+
+stopifnot(
+  ncol(y) == 20,
+  !anyNA(y$samples$group),
+  identical(as.vector(table(y$samples$group)), c(5L, 5L, 7L, 3L))
+)
+table(y$samples$visit, y$samples$response)
+```
+
+### Filter for expression
+
+```{r}
+keep <- filterByExpr(y, group = y$samples$group)
+y <- y[keep, , keep.lib.sizes = FALSE]
+```
+
+### Compute TMM scaling factors
+
+```{r}
+y <- normLibSizes(y)
+```
+
+Show library sizes
+
+```{r}
+png(here(figures, "lib-sizes.png"), width = 9, height = 5, units = "in", res = 300)
+par(mar = c(7, 4, 2, 1))
+barplot(
+  y$samples$lib.size / 1e6,
+  names.arg = colnames(y),
+  col = as.integer(y$samples$response),
+  las = 2,
+  cex.names = 0.7,
+  ylab = "Library size (millions)",
+  main = "Library Sizes"
+)
+legend("topright", legend = levels(y$samples$response), fill = palette()[seq_along(levels(y$samples$response))])
+dev.off()
+```
+
+Show the MDS plot of the normalized counts.
+
+```{r}
+png(here(figures, "mds.png"), width = 12, height = 5, units = "in", res = 300)
+par(mfrow = c(1, 2))
+plotMDS(y, col = y$samples$response, pch = 19, main = "By Response")
+legend(
+  "bottomleft",
+  legend = levels(y$samples$response),
+  col = palette()[seq_along(levels(y$samples$response))],
+  pch = 19
+)
+plotMDS(y, col = y$samples$visit, pch = 19, main = "By Visit")
+legend(
+  "bottomleft",
+  legend = levels(y$samples$visit),
+  col = palette()[seq_along(levels(y$samples$visit))],
+  pch = 19
+)
+dev.off()
+```
+
+Do the technical and clinical covariates contribute to the variation? Platform, GEO batch and
+FFPE are all patient-level here.
+
+```{r}
+lcpm <- cpm(y, log = TRUE)
+
+mds_vars <- c(
+  "Platform" = "platform",
+  "GEO Batch" = "geo_batch",
+  "Preservation" = "preservation",
+  "Antibody" = "antibody",
+  "Patient" = "patient",
+  "Group" = "group"
+)
+
+png(here(figures, "mds-covariates.png"), width = 15, height = 10, units = "in", res = 300)
+par(mfrow = c(2, 3))
+for (i in seq_along(mds_vars)) {
+  f <- factor(y$samples[[mds_vars[i]]])
+  cols <- hcl.colors(nlevels(f), "Dark 3")
+  plotMDS(lcpm, col = cols[f], pch = 19, main = paste("By", names(mds_vars)[i]))
+  legend("topright", legend = levels(f), col = cols, pch = 19, cex = 0.7)
+}
+dev.off()
+```
+
+Show QC plots
+
+```{r}
+png(here(figures, "rle-boxplot.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_boxplot2(lcpm, metadata = y$samples, fill_by = "response", rle = TRUE, las = 2)
+dev.off()
+
+png(here(figures, "lib-density.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_density2(lcpm, metadata = y$samples, col_by = "response")
+dev.off()
+```
+
+### Platform-corrected logCPMs
+
+Remove the platform effect from the logCPMs while protecting the visit x response groups. These
+are the `logcounts` saved for the meta-analysis. The DE models use `platform` as a covariate
+instead.
+
+```{r}
+design0 <- model.matrix(~ 0 + group, data = y$samples)
+stopifnot(identical(rownames(design0), colnames(lcpm)))
+lcpm.c <- limma::removeBatchEffect(lcpm, batch = y$samples$platform, design = design0)
+```
+
+### Perform DE testing
+
+One cell-means model on visit x response, adjusted for sequencing platform, with patient as a
+blocking factor. The within-patient correlation is estimated by `duplicateCorrelation()` inside
+`voomLmFit()`, so On - Pre contrasts use the pairing where it exists. Contrasts:
+
+- Pre (predictive, 5 vs 5): R - NR
+- On (the paper's primary; descriptive): R - NR
+- Change: On - Pre within R, On - Pre within NR, and the difference between the two changes
+
+```{r}
+design <- model.matrix(~ 0 + group + platform, data = y$samples)
+colnames(design) <- sub("^group", "", colnames(design))
+stopifnot(identical(rownames(design), colnames(y)), limma::is.fullrank(design))
+
+cm <- makeContrasts(
+  pre_r_vs_nr = Pre_R - Pre_NR,
+  on_r_vs_nr = On_R - On_NR,
+  on_vs_pre_r = On_R - Pre_R,
+  on_vs_pre_nr = On_NR - Pre_NR,
+  r_vs_nr_change = (On_R - Pre_R) - (On_NR - Pre_NR),
+  levels = design
+)
+
+fit <- voomLmFit(
+  y,
+  design = design,
+  block = y$samples$patient,
+  sample.weights = TRUE
+)
+fit$correlation
+
+fit2 <- contrasts.fit(fit, cm)
+fit2 <- limma::eBayes(fit2, robust = TRUE)
+```
+
+Sensitivity fit: add tissue preservation (FFPE vs frozen). FFPE occurs only in responders, so the
+FFPE coefficient is estimated from responders alone and the R - NR contrasts then rest on the
+frozen responders (Pre: 35, 409, 98; On: 98 only). The On - Pre changes are unaffected because
+preservation is constant within patient, so only the R - NR contrasts are kept from this fit.
+
+```{r}
+design_ffpe <- model.matrix(~ 0 + group + platform + preservation, data = y$samples)
+colnames(design_ffpe) <- sub("^group", "", colnames(design_ffpe))
+stopifnot(identical(rownames(design_ffpe), colnames(y)), limma::is.fullrank(design_ffpe))
+
+cm_ffpe <- makeContrasts(
+  pre_r_vs_nr = Pre_R - Pre_NR,
+  on_r_vs_nr = On_R - On_NR,
+  levels = design_ffpe
+)
+
+fit_ffpe <- voomLmFit(
+  y,
+  design = design_ffpe,
+  block = y$samples$patient,
+  sample.weights = TRUE
+)
+fit_ffpe$correlation
+
+fit_ffpe2 <- contrasts.fit(fit_ffpe, cm_ffpe)
+fit_ffpe2 <- limma::eBayes(fit_ffpe2, robust = TRUE)
+
+# Combine all results into a list of data.frames
+results <- list(
+  "Pre_R_vs_NR" = limma_to_df(fit2, "pre_r_vs_nr"),
+  "On_R_vs_NR" = limma_to_df(fit2, "on_r_vs_nr"),
+  "OnVsPre_R" = limma_to_df(fit2, "on_vs_pre_r"),
+  "OnVsPre_NR" = limma_to_df(fit2, "on_vs_pre_nr"),
+  "R_vs_NR_Change" = limma_to_df(fit2, "r_vs_nr_change"),
+  "Pre_R_vs_NR_ffpeAdj" = limma_to_df(fit_ffpe2, "pre_r_vs_nr"),
+  "On_R_vs_NR_ffpeAdj" = limma_to_df(fit_ffpe2, "on_r_vs_nr")
+)
+
+lapply(results, \(x) table(x$feature_type, x$FDR < 0.1))
+```
+
+Show the voom sample weights. Low weights flag poor-quality samples.
+
+```{r}
+png(here(figures, "voom-sample-weights.png"), width = 9, height = 5, units = "in", res = 300)
+par(mar = c(7, 4, 2, 1))
+barplot(
+  fit$targets$sample.weight,
+  names.arg = colnames(y),
+  col = as.integer(y$samples$group),
+  las = 2,
+  cex.names = 0.7,
+  ylab = "Sample weight",
+  main = "voom Sample Weights"
+)
+abline(h = 1, lty = 2)
+legend("topright", legend = levels(y$samples$group), fill = palette()[seq_along(levels(y$samples$group))], cex = 0.7)
+dev.off()
+```
+
+Show differential expression plots. One figure per contrast set (response, change), split by
+feature type.
+
+```{r}
+contrast_sets <- list(
+  response = c(
+    "Pre_R_vs_NR" = "R vs NR (Pre)",
+    "On_R_vs_NR" = "R vs NR (On)",
+    "Pre_R_vs_NR_ffpeAdj" = "R vs NR (Pre, FFPE adj.)",
+    "On_R_vs_NR_ffpeAdj" = "R vs NR (On, FFPE adj.)"
+  ),
+  change = c(
+    "OnVsPre_R" = "On vs Pre (R)",
+    "OnVsPre_NR" = "On vs Pre (NR)",
+    "R_vs_NR_Change" = "R vs NR (On - Pre change)"
+  )
+)
+
+feature_sets <- list(
+  gene = list(
+    file = "gene",
+    x_axis_limits = c(-10, 10),
+    y_axis_limits = c(0, 12),
+    label_sig = TRUE,
+    lab = "label"
+  ),
+  TE = list(
+    file = "te-subfamily",
+    x_axis_limits = c(-6, 6),
+    y_axis_limits = c(0, 6),
+    label_sig = FALSE,
+    lab = NULL
+  )
+)
+
+for (set_name in names(contrast_sets)) {
+  titles <- contrast_sets[[set_name]]
+
+  for (ft in names(feature_sets)) {
+    opts <- feature_sets[[ft]]
+    dfs <- lapply(names(titles), function(nm) {
+      df <- results[[nm]]
+      df[df$feature_type == ft, ]
+    })
+
+    png(
+      here(figures, paste0("differential-expression_", set_name, "_", opts$file, ".png")),
+      width = 6 * length(titles),
+      height = 10,
+      units = "in",
+      res = 300
+    )
+    par(mfrow = c(2, length(titles)))
+    for (i in seq_along(titles)) {
+      coriell::plot_volcano2(
+        dfs[[i]],
+        lab = opts$lab,
+        fdr = 0.1,
+        label_sig = opts$label_sig,
+        x_axis_limits = opts$x_axis_limits,
+        y_axis_limits = opts$y_axis_limits,
+        main = titles[[i]]
+      )
+    }
+    for (i in seq_along(titles)) {
+      coriell::plot_md2(
+        dfs[[i]],
+        lab = opts$lab,
+        fdr = 0.1,
+        label_sig = opts$label_sig,
+        y_axis_limits = opts$x_axis_limits,
+        main = titles[[i]]
+      )
+    }
+    dev.off()
+  }
+}
+```
+
+## Save the final SE object for meta-analysis
+
+`logcounts` are the platform-corrected logCPMs. `fit`, `design` and `contrasts` are lists with one
+entry per fit (`main`, `ffpe_adj`).
+
+```{r}
+stopifnot(
+  identical(colnames(lcpm.c), colnames(y)),
+  identical(rownames(lcpm.c), rownames(y))
+)
+
+processed <- SummarizedExperiment(
+  assays = list(counts = y$counts, logcounts = lcpm.c),
+  colData = y$samples,
+  rowData = y$genes,
+  metadata = list(
+    results = results,
+    fit = list(main = fit2, ffpe_adj = fit_ffpe2),
+    design = list(main = design, ffpe_adj = design_ffpe),
+    contrasts = list(main = cm, ffpe_adj = cm_ffpe),
+    design_notes = design_notes
+  )
+)
+
+saveRDS(processed, here(rdsfiles, "processed-se.rds"))
+```

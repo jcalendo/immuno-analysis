@@ -1,0 +1,363 @@
+---
+title: PRJEB25780 Analysis
+format: html
+author: Gennaro Calendo
+---
+
+Transcript (ENST) and individual TE-locus differential expression by pembrolizumab response with
+`edgeR` quasi-likelihood tests
+
+## Design notes
+
+The sample set, response definition and contrasts are the same as in `02_analysis.qmd` (gene /
+TE-subfamily limma-voom analysis); see its "Design notes", `README.md` and
+`doc/design-audit.md`. This script keeps the transcript + TE-locus feature level and uses
+`glmQLFit(robust = TRUE)` / `glmQLFTest()` instead of limma-voom.
+
+- **Tumors only.** The 33 matched normal gastric tissues (`PB-16-NNN-N_RNA`, deposited 2019) are
+  dropped. One pre-treatment tumor per patient (n = 45), so no patient term is needed.
+- **Response labels** come from `doc/PRJEB25780_kim2018_clinical.csv` (Cao et al. 2023 Chin J
+  Cancer Res Table S1, PMC10334491; cross-checked against COMPASS). Responder = CR + PR (12),
+  non-responder = SD + PD (33).
+- **MSI-H / EBV+ confounding.** All 9 MSI-H or EBV+ tumors are responders and none of the
+  non-responders are, so the primary R vs NR contrast is confounded with MSI-H/EBV biology. It is
+  not adjusted for (the response effect would rest on 3 responders); instead a sensitivity fit
+  is run on MSS, EBV-negative tumors only (R 3 vs NR 32; PB-16-055, MSI by pentaplex PCR, is also
+  removed).
+- **Fits:** `~0 + response` (primary, R - NR); `~0 + bor` (secondary, CR - PD, PR - PD,
+  SD - PD); `~0 + response` on the MSS/EBV-negative subset (sensitivity). The subset reuses the
+  full-set expression filter and recomputes TMM factors.
+- **logcounts** are TMM log-CPMs. There is no batch or covariate to remove.
+
+## Set up
+
+```{r}
+suppressPackageStartupMessages(library(coriell))
+suppressPackageStartupMessages(library(here))
+suppressPackageStartupMessages(library(data.table))
+suppressPackageStartupMessages(library(SummarizedExperiment))
+suppressPackageStartupMessages(library(edgeR))
+
+datafiles <- here("results", "PRJEB25780", "data-files", "01")
+figures <- here("results", "PRJEB25780", "figures", "01")
+rdsfiles <- here("results", "PRJEB25780", "rds-files", "01")
+
+invisible(sapply(c(datafiles, figures, rdsfiles), dir.create, showWarnings = F, recursive = T))
+
+design_notes <- c(
+  "Same sample set and contrasts as 02_analysis.qmd; edgeR QL (robust = TRUE) on transcripts + individual TE loci; TE loci overlapping exons/UTRs removed.",
+  "Tumors only: the 33 matched normal gastric tissues (PB-16-NNN-N_RNA) are dropped. One pre-treatment tumor per patient, n = 45.",
+  "Response labels from doc/PRJEB25780_kim2018_clinical.csv (Cao et al. 2023 Chin J Cancer Res Table S1, PMC10334491; BOR identical to COMPASS Kim_clinical.tsv).",
+  "Responder = CR + PR (12: CR 3, PR 9), non-responder = SD + PD (33: SD 15, PD 18).",
+  "MSI-H (5) and EBV+ (4) are all responders; primary R vs NR is confounded with MSI-H/EBV biology and not adjusted. Sensitivity fit on MSS/EBV-negative tumors (PB-16-055 pentaplex-MSI also removed): n = 35, R 3 vs NR 32.",
+  "Secondary RECIST fit ~0 + bor: CR - PD, PR - PD, SD - PD.",
+  "logcounts = TMM logCPM; no batch variable deposited, nothing removed."
+)
+```
+
+## Read in `rmskProfiler` counts
+
+rowRanges can be dropped to save space
+
+```{r}
+se <- readRDS(here("data", "PRJEB25780", "03_rmskProfiler", "se.rds"))
+rowData(se)$Ranges <- NULL
+```
+
+## Read in metadata and align with SE
+
+The ENA file report gives the sample alias for every run. The patient ID is the alias without the
+`-N` (normal) and `_RNA` suffixes.
+
+```{r}
+metadata <- fread(here("doc", "PRJEB25780_filereport.tsv"))
+metadata <- metadata[library_strategy == "RNA-Seq"]
+metadata[, `:=`(
+  patient = sub("(-N)?_RNA$", "", sample_alias),
+  tissue = fifelse(grepl("-N_RNA$", sample_alias), "normal", "tumor")
+)]
+stopifnot(
+  !anyDuplicated(metadata$sample_accession),
+  all(grepl("^PB-16-[0-9]{3}$", metadata$patient))
+)
+
+clin_file <- here("doc", "PRJEB25780_kim2018_clinical.csv")
+if (!file.exists(clin_file)) {
+  stop(
+    "Missing ", clin_file, ". Build it from Cao et al. 2023 Chin J Cancer Res Table S1 ",
+    "(https://pmc.ncbi.nlm.nih.gov/articles/PMC10334491/); see scripts/PRJEB25780/README.md."
+  )
+}
+clinical <- fread(clin_file)
+stopifnot(nrow(clinical) == 45, !anyDuplicated(clinical$patient))
+
+metadata <- merge(
+  metadata,
+  clinical[, .(patient, ep_id, sex = sex_ena, bor, response, tcga_subtype, msi_h, ebv_pos,
+               msi_pentaplex, msi_score_wes, mutation_load, immune_signature, pathology)],
+  by = "patient",
+  all.x = TRUE
+)
+
+stopifnot(
+  !anyDuplicated(metadata$sample_accession),
+  all(colnames(se) %chin% metadata$sample_accession),
+  !anyNA(metadata[tissue == "tumor"]$response)
+)
+```
+
+Align with SE object and add as object metadata
+
+```{r}
+setDF(metadata, rownames = metadata$sample_accession)
+metadata <- metadata[colnames(se), ]
+stopifnot(identical(rownames(metadata), colnames(se)))
+colData(se) <- cbind(colData(se), metadata)
+```
+
+## Keep the pre-treatment tumors
+
+```{r}
+se <- se[, se$tissue == "tumor"]
+
+se$response <- factor(se$response, levels = c("NR", "R"))
+se$bor <- factor(se$bor, levels = c("PD", "SD", "PR", "CR"))
+se$tcga_subtype <- factor(se$tcga_subtype, levels = c("GS", "CIN", "EBV", "MSI-H"))
+se$mss_ebv_neg <- !se$tcga_subtype %in% c("MSI-H", "EBV") & se$msi_pentaplex == "MSS"
+
+stopifnot(
+  ncol(se) == 45,
+  !anyDuplicated(se$patient),
+  !anyNA(se$response),
+  !anyNA(se$bor),
+  identical(as.vector(table(se$response)), c(33L, 12L)),
+  identical(as.vector(table(se$bor)), c(18L, 15L, 9L, 3L)),
+  sum(se$mss_ebv_neg) == 35
+)
+table(se$tcga_subtype, se$response)
+```
+
+## Remove any TEs within exons
+
+```{r}
+# Select hash IDs in exons to drop
+drop_te <- subset(
+  rowData(se),
+  !is.na(Hash) &
+    (hasUnstrandedExonic == TRUE | hasUnstranded3UTR == TRUE | hasUnstranded5UTR == TRUE),
+  select = "Hash",
+  drop = TRUE
+)
+
+se <- se[!rownames(se) %chin% drop_te, ]
+```
+
+## `edgeR` pipeline
+
+### Filter for expression
+
+```{r}
+y <- SE2DGEList(se)
+stopifnot(identical(rownames(y$samples), colnames(y)))
+y$samples$group <- y$samples$response
+
+keep <- filterByExpr(y, group = y$samples$group)
+y <- y[keep, , keep.lib.sizes = FALSE]
+
+# Reorder by response for better visualization
+y <- y[, order(y$samples$response, y$samples$bor)]
+
+rm(se)
+invisible(gc())
+```
+
+### Compute TMM scaling factors
+
+```{r}
+y <- normLibSizes(y)
+lcpm <- cpm(y, log = TRUE)
+```
+
+Show the MDS plot of the normalized counts.
+
+```{r}
+mds_vars <- c(
+  "Response" = "response",
+  "RECIST" = "bor",
+  "TCGA Subtype" = "tcga_subtype",
+  "Sex" = "sex"
+)
+
+png(here(figures, "mds.png"), width = 12, height = 10, units = "in", res = 300)
+par(mfrow = c(2, 2))
+for (i in seq_along(mds_vars)) {
+  f <- factor(y$samples[[mds_vars[i]]])
+  plotMDS(lcpm, col = as.integer(f), pch = 19, main = paste("By", names(mds_vars)[i]))
+  legend("bottomleft", legend = levels(f), col = palette()[seq_along(levels(f))], pch = 19)
+}
+dev.off()
+```
+
+Show QC plots
+
+```{r}
+png(here(figures, "rle-boxplot.png"), width = 12, height = 6, units = "in", res = 300)
+coriell::plot_boxplot2(lcpm, metadata = y$samples, fill_by = "response", rle = TRUE, las = 2)
+dev.off()
+
+png(here(figures, "lib-density.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_density2(lcpm, metadata = y$samples, col_by = "response")
+dev.off()
+```
+
+### Perform DE testing
+
+Primary fit: responders (CR + PR) vs non-responders (SD + PD). Each patient contributes one
+sample, so no patient term is needed.
+
+```{r}
+design <- model.matrix(~ 0 + response, data = y$samples)
+colnames(design) <- sub("^response", "", colnames(design))
+stopifnot(
+  identical(rownames(design), colnames(y)),
+  limma::is.fullrank(design),
+  ncol(y) - ncol(design) > 0
+)
+
+fit <- glmQLFit(y, design = design, robust = TRUE)
+
+contrasts <- limma::makeContrasts(R_vs_NR = R - NR, levels = design)
+r_vs_nr <- glmQLFTest(fit, contrast = contrasts[, "R_vs_NR"])
+```
+
+Secondary fit: RECIST groups, PD as the reference.
+
+```{r}
+design_bor <- model.matrix(~ 0 + bor, data = y$samples)
+colnames(design_bor) <- sub("^bor", "", colnames(design_bor))
+stopifnot(identical(rownames(design_bor), colnames(y)), limma::is.fullrank(design_bor))
+
+fit_bor <- glmQLFit(y, design = design_bor, robust = TRUE)
+
+contrasts_bor <- limma::makeContrasts(
+  CR_vs_PD = CR - PD,
+  PR_vs_PD = PR - PD,
+  SD_vs_PD = SD - PD,
+  levels = design_bor
+)
+```
+
+Sensitivity fit: MSS, EBV-negative tumors only (R 3 vs NR 32).
+
+```{r}
+y_mss <- y[, y$samples$mss_ebv_neg]
+y_mss$samples$response <- droplevels(y_mss$samples$response)
+y_mss <- normLibSizes(y_mss)
+
+stopifnot(
+  ncol(y_mss) == 35,
+  identical(as.vector(table(y_mss$samples$response)), c(32L, 3L)),
+  !any(y_mss$samples$tcga_subtype %in% c("MSI-H", "EBV"))
+)
+
+design_mss <- model.matrix(~ 0 + response, data = y_mss$samples)
+colnames(design_mss) <- sub("^response", "", colnames(design_mss))
+stopifnot(identical(rownames(design_mss), colnames(y_mss)), limma::is.fullrank(design_mss))
+
+fit_mss <- glmQLFit(y_mss, design = design_mss, robust = TRUE)
+contrasts_mss <- limma::makeContrasts(R_vs_NR_MSS_EBVneg = R - NR, levels = design_mss)
+
+results <- list(
+  "R_vs_NR" = edger_to_df(r_vs_nr),
+  "R_vs_NR_MSS_EBVneg" = edger_to_df(
+    glmQLFTest(fit_mss, contrast = contrasts_mss[, "R_vs_NR_MSS_EBVneg"])
+  ),
+  "CR_vs_PD" = edger_to_df(glmQLFTest(fit_bor, contrast = contrasts_bor[, "CR_vs_PD"])),
+  "PR_vs_PD" = edger_to_df(glmQLFTest(fit_bor, contrast = contrasts_bor[, "PR_vs_PD"])),
+  "SD_vs_PD" = edger_to_df(glmQLFTest(fit_bor, contrast = contrasts_bor[, "SD_vs_PD"]))
+)
+
+lapply(results, \(x) table(ifelse(x$feature_id %like% "^ENST", "tx", "TE"), x$FDR < 0.1))
+```
+
+Show differential expression plots. One figure per contrast set (response, RECIST), split into
+transcripts and TE loci.
+
+```{r}
+contrast_sets <- list(
+  response = c(
+    "R_vs_NR" = "R vs NR (all)",
+    "R_vs_NR_MSS_EBVneg" = "R vs NR (MSS, EBV-neg)"
+  ),
+  recist = c(
+    "CR_vs_PD" = "CR vs PD",
+    "PR_vs_PD" = "PR vs PD",
+    "SD_vs_PD" = "SD vs PD"
+  )
+)
+
+feature_sets <- list(
+  tx = list(is_tx = TRUE, x_axis_limits = c(-10, 10)),
+  te = list(is_tx = FALSE, x_axis_limits = c(-6, 6))
+)
+
+for (set_name in names(contrast_sets)) {
+  titles <- contrast_sets[[set_name]]
+
+  for (ft in names(feature_sets)) {
+    opts <- feature_sets[[ft]]
+    dfs <- lapply(names(titles), function(nm) {
+      df <- results[[nm]]
+      df[(df$feature_id %like% "^ENST") == opts$is_tx, ]
+    })
+
+    png(
+      here(figures, paste0("differential-expression_", set_name, "_", ft, ".png")),
+      width = 6 * length(titles),
+      height = 10,
+      units = "in",
+      res = 300
+    )
+    par(mfrow = c(2, length(titles)), mar = c(6, 4, 3, 1))
+    for (i in seq_along(titles)) {
+      coriell::plot_volcano2(
+        dfs[[i]],
+        fdr = 0.1,
+        x_axis_limits = opts$x_axis_limits,
+        main = titles[[i]]
+      )
+    }
+    for (i in seq_along(titles)) {
+      coriell::plot_md2(
+        dfs[[i]],
+        fdr = 0.1,
+        y_axis_limits = opts$x_axis_limits,
+        main = titles[[i]]
+      )
+    }
+    dev.off()
+  }
+}
+```
+
+## Save the final SE object for meta-analysis
+
+`fit`, `design` and `contrasts` are lists with one entry per fit (`response`, `bor`,
+`mss_ebv_neg`).
+
+```{r}
+processed <- SummarizedExperiment(
+  assays = list(counts = y$counts, logcounts = lcpm),
+  colData = y$samples,
+  rowData = y$genes,
+  metadata = list(
+    results = results,
+    fit = list(response = fit, bor = fit_bor, mss_ebv_neg = fit_mss),
+    design = list(response = design, bor = design_bor, mss_ebv_neg = design_mss),
+    contrasts = list(response = contrasts, bor = contrasts_bor, mss_ebv_neg = contrasts_mss),
+    design_notes = design_notes
+  )
+)
+
+saveRDS(processed, here(rdsfiles, "processed-se.rds"))
+```

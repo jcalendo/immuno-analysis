@@ -1,0 +1,361 @@
+---
+title: PRJNA557841 Analysis
+format: html
+author: Gennaro Calendo
+---
+
+Test transcripts (ENST) and individual TE loci from `rmskProfiler` for differential expression by
+durable clinical benefit from anti-PD-1/PD-L1 with the edgeR quasi-likelihood pipeline.
+
+## Design notes
+
+The sample set, covariates and contrasts are the same as in `02_analysis.qmd` (gene / TE-subfamily
+limma-voom analysis); see its "Design notes" and `README.md` for the full rationale.
+
+ - Features are transcripts and individual TE loci. TE loci that overlap exons/UTRs are removed.
+ - All 27 GEO samples are pre-treatment NSCLC tumours, one per patient, so no patient term is
+   needed and no samples are removed.
+ - Response is durable clinical benefit (DCB: PR or SD lasting > 6 months) vs no durable benefit
+   (NDB) as assigned by Jung et al. 2019 in Supplementary Table 3 (`doc/PRJNA557841_clinical.csv`).
+   GEO only has PFS. Every censored patient was followed > 6 months, so all 27 are evaluable:
+   **DCB 8 / NDB 19**.
+ - NSCLC 1708 (GSM3995409) is DCB although it progressed at 168 days. A sensitivity fit uses the
+   strict PFS >= 183 days rule (**DCB 7 / NDB 20**).
+ - The design is `~0 + benefit + sex` (22 M / 5 F), fit with `glmQLFit(robust = TRUE)` and tested
+   with `glmQLFTest()`. An exploratory fit `~ l1_methylation + sex` tests association with the
+   standardised global LINE-1 methylation level from Supplementary Table 3, the paper's main
+   predictor. 02 uses `voomLmFit()` + `eBayes(robust = TRUE)` for the same designs.
+ - Library year (2017 / 2018, from the GEO `description`) is shown on the MDS plots but not
+   modelled.
+
+## Set up
+
+```{r}
+suppressPackageStartupMessages(library(coriell))
+suppressPackageStartupMessages(library(here))
+suppressPackageStartupMessages(library(data.table))
+suppressPackageStartupMessages(library(SummarizedExperiment))
+suppressPackageStartupMessages(library(edgeR))
+
+datafiles <- here("results", "PRJNA557841", "data-files", "01")
+figures <- here("results", "PRJNA557841", "figures", "01")
+rdsfiles <- here("results", "PRJNA557841", "rds-files", "01")
+
+invisible(sapply(c(datafiles, figures, rdsfiles), dir.create, showWarnings = F, recursive = T))
+```
+
+## Read in `rmskProfiler` counts
+
+rowRanges can be dropped to save space
+
+```{r}
+se <- readRDS(here("data", "PRJNA557841", "03_rmskProfiler", "se.rds"))
+rowData(se)$Ranges <- NULL
+```
+
+## Read in metadata and align with SE
+
+GEO characteristics (sex, age, PFS) come from the series matrix. The DCB / NDB label and the
+global L1 methylation level come from Supplementary Table 3 of the paper.
+
+```{r}
+metadata <- fread(here("doc", "PRJNA557841_geo_characteristics.csv"))
+metadata <- janitor::clean_names(metadata)
+
+clinical <- fread(here("doc", "PRJNA557841_clinical.csv"))
+
+metadata[, patient_id := as.integer(sub("^NSCLC ", "", title))]
+metadata <- merge(metadata, clinical, by = "patient_id", all.x = TRUE)
+
+metadata[, `:=`(
+  sex = factor(ch_gender, levels = c("male", "female")),
+  age = as.numeric(ch_age),
+  pfs_days = as.numeric(ch_pfs_time),
+  pfs_event_geo = as.integer(ch_progression_free_survival_pfs),
+  library_year = sub("^R_(1[0-9])_.*$", "20\\1", description),
+  library_code = sub("^R_[0-9]+_[0-9]+_([A-Z]+)_WTS$", "\\1", description)
+)]
+
+# Supplementary Table 3 must agree with GEO for every patient
+stopifnot(
+  !anyDuplicated(metadata$gsm),
+  !anyNA(metadata$clinical_benefit),
+  identical(metadata$pfs_event_geo, metadata$pfs_event),
+  isTRUE(all.equal(metadata$pfs_days / 30, metadata$pfs_months, tolerance = 1e-3))
+)
+
+# Authors' label (primary) and strict PFS >= 6 months rule (sensitivity)
+metadata[, benefit := factor(clinical_benefit, levels = c("NDB", "DCB"))]
+metadata[,
+  benefit_strict := factor(
+    fcase(
+      pfs_days >= 183     , "DCB" ,
+      pfs_event_geo == 1  , "NDB" ,
+      default = NA_character_
+    ),
+    levels = c("NDB", "DCB")
+  )
+]
+```
+
+Align with SE object and add as object metadata
+
+```{r}
+setDF(metadata, rownames = metadata$gsm)
+stopifnot(all(colnames(se) %in% rownames(metadata)))
+metadata <- metadata[colnames(se), ]
+
+stopifnot(
+  identical(rownames(metadata), colnames(se)),
+  !anyNA(metadata$benefit),
+  !anyNA(metadata$benefit_strict),
+  !anyNA(metadata$sex),
+  !anyNA(metadata$global_l1_methylation)
+)
+
+colData(se) <- cbind(colData(se), metadata)
+```
+
+## Remove any TEs within exons
+
+```{r}
+# Select hash IDs in exons to drop
+drop_te <- subset(
+  rowData(se),
+  !is.na(Hash) &
+    (hasUnstrandedExonic == TRUE | hasUnstranded3UTR == TRUE | hasUnstranded5UTR == TRUE),
+  select = "Hash",
+  drop = TRUE
+)
+
+se <- se[!rownames(se) %chin% drop_te, ]
+```
+
+## Sample filters
+
+All 27 samples are pre-treatment, one per patient, and evaluable for DCB (same samples as 02).
+
+```{r}
+stopifnot(
+  ncol(se) == 27,
+  !anyDuplicated(se$patient_id),
+  identical(as.vector(table(se$benefit)), c(19L, 8L)),
+  identical(as.vector(table(se$benefit_strict)), c(20L, 7L)),
+  identical(as.vector(table(se$sex)), c(22L, 5L))
+)
+table(se$benefit, se$sex)
+```
+
+## `edgeR` pipeline
+
+### Filter for expression
+
+```{r}
+y <- SE2DGEList(se)
+stopifnot(identical(rownames(y$samples), colnames(y)))
+
+y$samples$group <- factor(y$samples$benefit, levels = c("NDB", "DCB"))
+y$samples$benefit_strict <- factor(y$samples$benefit_strict, levels = c("NDB", "DCB"))
+y$samples$sex <- factor(y$samples$sex, levels = c("male", "female"))
+y$samples$l1_methylation <- as.numeric(scale(y$samples$global_l1_methylation))
+y$samples$l1_methylation_group <- factor(
+  ifelse(y$samples$global_l1_methylation < median(y$samples$global_l1_methylation), "low", "high"),
+  levels = c("low", "high")
+)
+
+stopifnot(
+  !anyNA(y$samples$group),
+  !anyNA(y$samples$sex),
+  identical(as.vector(table(y$samples$group)), c(19L, 8L))
+)
+
+keep <- filterByExpr(y, group = y$samples$group)
+y <- y[keep, , keep.lib.sizes = FALSE]
+
+# Reorder by group for better visualization
+y <- y[, order(y$samples$group)]
+
+rm(se)
+invisible(gc())
+```
+
+### Compute TMM scaling factors
+
+```{r}
+y <- normLibSizes(y)
+```
+
+Show the MDS plots of the normalized counts.
+
+```{r}
+lcpm <- cpm(y, log = TRUE)
+
+mds_vars <- c(
+  "Clinical Benefit" = "group",
+  "Sex" = "sex",
+  "Library Year" = "library_year",
+  "Library Code" = "library_code",
+  "PFS Event" = "pfs_event_geo",
+  "Global L1 Methylation" = "l1_methylation_group"
+)
+
+png(here(figures, "mds-covariates.png"), width = 12, height = 8, units = "in", res = 300)
+par(mfrow = c(2, 3))
+for (i in seq_along(mds_vars)) {
+  f <- factor(y$samples[[mds_vars[i]]])
+  plotMDS(
+    lcpm,
+    col = as.integer(f),
+    pch = 19,
+    main = paste("By", names(mds_vars)[i]),
+    gene.selection = "common",
+    top = 1e3
+  )
+  legend("topright", legend = levels(f), col = palette()[seq_along(levels(f))], pch = 19)
+}
+dev.off()
+```
+
+Show QC plots
+
+```{r}
+png(here(figures, "rle-boxplot.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_boxplot2(lcpm, metadata = y$samples, fill_by = "group", rle = TRUE, las = 2)
+dev.off()
+
+png(here(figures, "lib-density.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_density2(lcpm, metadata = y$samples, col_by = "group")
+dev.off()
+```
+
+### Perform DE testing
+
+Cell-means model with clinical benefit and sex. NDB is the reference. Each patient contributes
+one sample, so no patient term is needed.
+
+```{r}
+design <- model.matrix(~ 0 + group + sex, data = y$samples)
+colnames(design) <- sub("^group", "", colnames(design))
+stopifnot(
+  identical(rownames(design), colnames(y)),
+  limma::is.fullrank(design),
+  ncol(y) - ncol(design) > 0
+)
+
+fit <- glmQLFit(y, design = design, robust = TRUE)
+
+contrasts <- limma::makeContrasts(DCB_vs_NDB = DCB - NDB, levels = design)
+dcb_vs_ndb <- glmQLFTest(fit, contrast = contrasts[, "DCB_vs_NDB"])
+```
+
+Sensitivity fit with the strict PFS >= 183 days rule (NSCLC 1708 moves from DCB to NDB).
+
+```{r}
+design_s <- model.matrix(~ 0 + benefit_strict + sex, data = y$samples)
+colnames(design_s) <- sub("^benefit_strict", "", colnames(design_s))
+stopifnot(
+  identical(rownames(design_s), colnames(y)),
+  limma::is.fullrank(design_s),
+  identical(as.vector(table(y$samples$benefit_strict)), c(20L, 7L))
+)
+
+fit_s <- glmQLFit(y, design = design_s, robust = TRUE)
+
+contrasts_s <- limma::makeContrasts(DCB_vs_NDB_strict = DCB - NDB, levels = design_s)
+dcb_vs_ndb_strict <- glmQLFTest(fit_s, contrast = contrasts_s[, "DCB_vs_NDB_strict"])
+```
+
+Exploratory fit against the standardised global L1 methylation level (logFC per SD).
+
+```{r}
+design_m <- model.matrix(~ l1_methylation + sex, data = y$samples)
+stopifnot(
+  identical(rownames(design_m), colnames(y)),
+  limma::is.fullrank(design_m)
+)
+
+fit_m <- glmQLFit(y, design = design_m, robust = TRUE)
+l1_meth <- glmQLFTest(fit_m, coef = "l1_methylation")
+
+results <- list(
+  "DCB_vs_NDB" = edger_to_df(dcb_vs_ndb),
+  "DCB_vs_NDB_strict" = edger_to_df(dcb_vs_ndb_strict),
+  "L1_methylation" = edger_to_df(l1_meth)
+)
+
+lapply(results, \(x) table(ifelse(x$feature_id %like% "^ENST", "tx", "TE"), x$FDR < 0.1))
+```
+
+Show volcano and MA plots of the DE results
+
+```{r}
+titles <- c(
+  "DCB_vs_NDB" = "DCB vs NDB",
+  "DCB_vs_NDB_strict" = "DCB vs NDB (PFS >= 6 mo)",
+  "L1_methylation" = "Global L1 methylation (per SD)"
+)
+
+de_panel <- function(res, file) {
+  png(file, width = 18, height = 10, units = "in", res = 300)
+  par(mfrow = c(2, length(res)), mar = c(6, 4, 3, 1))
+  for (nm in names(res)) {
+    coriell::plot_volcano2(
+      res[[nm]],
+      fdr = 0.1,
+      x_axis_limits = c(-10, 10),
+      main = titles[nm]
+    )
+  }
+  for (nm in names(res)) {
+    coriell::plot_md2(
+      res[[nm]],
+      fdr = 0.1,
+      y_axis_limits = c(-10, 10),
+      main = titles[nm]
+    )
+  }
+  invisible(dev.off())
+}
+
+# Transcripts
+de_panel(
+  lapply(results, \(x) subset(x, feature_id %like% "^ENST")),
+  file = here(figures, "differential-expression_tx.png")
+)
+
+# TEs
+de_panel(
+  lapply(results, \(x) subset(x, !feature_id %like% "^ENST")),
+  file = here(figures, "differential-expression_te.png")
+)
+```
+
+## Save the final SE object for meta-analysis
+
+```{r}
+design_notes <- c(
+  "Transcript (ENST) + individual TE-locus counts from rmskProfiler; TE loci overlapping exons/UTRs removed.",
+  "All 27 GEO samples are pre-treatment tumours, one per patient (Jung et al. 2019, SMC NSCLC anti-PD-1/PD-L1 cohort); no samples removed.",
+  "Response = durable clinical benefit (DCB: PR/SD > 6 months) vs no durable benefit (NDB) as assigned by the authors in Supplementary Table 3 (doc/PRJNA557841_clinical.csv). Final groups: DCB 8 / NDB 19.",
+  "NSCLC 1708 (GSM3995409) is DCB despite progression at 168 days; sensitivity fit with strict PFS >= 183 days: DCB 7 / NDB 20.",
+  "Model: edgeR glmQLFit(~0 + group + sex, robust = TRUE) + glmQLFTest; contrast DCB - NDB. Same sample set and designs as 02 (which uses voomLmFit).",
+  "Exploratory fit ~ l1_methylation + sex (standardised global L1 methylation beta from Supp. Table 3); not a response contrast.",
+  "Library year (2017/2018, from the GEO description) shown on MDS, not modelled.",
+  "logcounts are TMM log-CPM without covariate removal."
+)
+
+processed <- SummarizedExperiment(
+  assays = list(counts = y$counts, logcounts = lcpm),
+  colData = y$samples,
+  rowData = y$genes,
+  metadata = list(
+    results = results,
+    fit = list(benefit = fit, strict = fit_s, methylation = fit_m),
+    design = list(benefit = design, strict = design_s, methylation = design_m),
+    contrasts = list(benefit = contrasts, strict = contrasts_s, methylation = "l1_methylation"),
+    design_notes = design_notes
+  )
+)
+
+saveRDS(processed, here(rdsfiles, "processed-se.rds"))
+```

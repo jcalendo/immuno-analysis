@@ -105,3 +105,11 @@ The following two RNA samples are in GEO but not in SRA or the local data: GSM55
 - In WES, **CYLD** truncating mutations were found only in responders (PD1-004, PD1-011; both PD-L1 high). **BAP1** mutations were found only in non-responders (3 of 4 with WES) (Figure 2A, Table 3).
 - TMB was low (0.44-3.95 mut/Mb) and did not differ between R and NR (p = 0.42). Two responders (PD1-017, PD1-032) had higher TMB (Table 2).
 - CIBERSORT showed more M2 macrophages in NR and more resting memory CD4 T cells and activated DCs in R. Only the M2 (CD163+) increase was confirmed by mIF (Figure 4).
+
+## Excluded from the analysis set (2026-12-04)
+
+This cohort is exome-capture RNA-seq, not whole-transcriptome RNA-seq, and is excluded under the
+project's library rule (see `doc/candidate-datasets.md` and `doc/design-audit.md`). Its processed
+outputs (`data/PRJNA753518/{01_fastp,02_salmon,03_rmskProfiler}` and `results/PRJNA753518`) were deleted on
+2026-12-04. The scripts are kept for reference. The raw fastq remain in the shared archive
+`/mnt/data/immuno-datasets/`, which `data/00_fastq/PRJNA753518` links to.

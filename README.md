@@ -33,10 +33,44 @@ Individual run-info information for each experiment can be found in the
     - Thymus tissue
     - anti-PD1
     - 26 BioSamples
+    - **Excluded (Dec 2026): Tempus xT RNA-seq, IDT xGen exome capture. Not whole-transcriptome RNA-seq; processed outputs kept on disk**
 - PRJNA762343
     - Esophageal and Gastroesophageal
     - anti-PD1
     - 37 BioSamples
+    - **Excluded (Dec 2026): TruSeq RNA Exome capture. Not whole-transcriptome RNA-seq; processed outputs kept on disk**
+
+
+#### Added December 2026 (scripts and download lists prepared; see `scripts/NEW_COHORTS.md`)
+
+- PRJNA923698 (Campbell 2023, CheckMate 064/067)
+    - Melanoma
+    - anti-PD1 (Nivolumab), anti-CTLA4 (Ipilimumab); sequential, combination or monotherapy
+    - 55 BioSamples (CheckMate 064 only; the CheckMate 067 exome-capture runs are excluded)
+- PRJNA706446 (Du 2021)
+    - Melanoma
+    - anti-PD1, anti-PD-L1, anti-PD1 + anti-CTLA4
+    - 27 BioSamples
+- PRJNA1224435 (cSCC, Nature 2025)
+    - Cutaneous squamous cell carcinoma
+    - anti-PD1 (Cemiplimab, neoadjuvant)
+    - 83 BioSamples
+- PRJEB25780 (Kim 2018)
+    - Metastatic gastric cancer
+    - anti-PD1 (Pembrolizumab)
+    - 78 BioSamples (45 tumours + 33 matched normals)
+- PRJNA482620 (Zhao 2019)
+    - Glioblastoma
+    - anti-PD1 (Nivolumab or Pembrolizumab)
+    - 34 BioSamples
+- PRJNA557841 (Jung 2019)
+    - Non-small cell lung carcinoma
+    - anti-PD1/PD-L1
+    - 27 BioSamples
+
+Only whole-transcriptome RNA-seq (poly-A or total RNA) is used; capture-based and targeted
+libraries are excluded. Further candidate datasets (backlog, excluded and controlled-access) are listed in
+`doc/candidate-datasets.md`.
 
 ### Workflow
 

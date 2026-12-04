@@ -139,3 +139,11 @@ All from [paper], Results and abstract:
 - CIBERSORTx (optimal-cutpoint Cox models, Table 3): higher M2 macrophages (HR 0.16, p=0.005) and activated memory CD4 T cells (HR 0.37, p=0.035) went with better RFS. Higher M1 macrophages (HR 2.79, p=0.045) and resting dendritic cells (HR 2.61, p=0.040) went with worse RFS.
 - Safety: 3 patients (8.1%) had grade 3 immune-related AEs (pneumonitis, hepatitis, colitis). There were no treatment-related deaths. Only 46% completed 12 months of durvalumab.
 - All 10 first-year relapses were systemic. Median OS was 30.7 months (post hoc).
+
+## Excluded from the analysis set (2026-12-04)
+
+This cohort is exome-capture RNA-seq, not whole-transcriptome RNA-seq, and is excluded under the
+project's library rule (see `doc/candidate-datasets.md` and `doc/design-audit.md`). Its processed
+outputs (`data/PRJNA762343/{01_fastp,02_salmon,03_rmskProfiler}` and `results/PRJNA762343`) were deleted on
+2026-12-04. The scripts are kept for reference. The raw fastq remain in the shared archive
+`/mnt/data/immuno-datasets/`, which `data/00_fastq/PRJNA762343` links to.

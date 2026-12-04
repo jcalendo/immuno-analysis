@@ -138,3 +138,12 @@ Read pairs = Bases / AvgSpotLen (run table). Dates are parsed from the GEO sampl
 - IMPRES outperformed published transcriptomic predictors, including cytolytic activity, PD-L1 expression, cohort-specific signatures and CIBERSORT CD8/CD4 abundance. The advantage held when SD patients were excluded. [Fig. 3A-B, Supp. Table 6]
 - Higher IMPRES was associated with better OS and PFS in ICB-treated published cohorts. This was not tested in MGH. [Fig. 2E-H]
 - Biologically, higher expression of stimulatory genes (HVEM, CD27, CD40) relative to inhibitory genes (CD276, TIM-3, CD200, VISTA) favoured response. Some features were specifically predictive pre- vs on-anti-PD-1 (Supp. Table 7C). [Fig. 3C-D]
+
+## Note added December 2026: overlap with PRJNA706446 (Du 2021, GSE168204)
+
+GSE115821 and GSE168204 are two halves of the same MGH cohort in Du et al. 2021 (Nat Commun,
+PMID 34654806). The two series share one patient, MGH 148, but no library or biopsy is deposited
+twice. **The response labels disagree:** GSE115821 labels patient 148 R, while GSE168204 and Du
+et al.'s Supplementary Data 1d give PD / NR. Du's Supplementary Data 1d also lists patients 62 and
+272 as pembrolizumab-treated. Resolve both points before any meta-analysis that pools the two
+series. See `scripts/PRJNA706446/README.md`.

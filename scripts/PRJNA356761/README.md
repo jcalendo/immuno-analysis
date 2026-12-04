@@ -37,11 +37,12 @@
 |---|---|---|---|---|
 | GEO GSE91061 | 109 GSM | 65 | 51 / 58 | 48 / 34 / 23 / 4 |
 | SRA run table (`doc/PRJNA356761_SraRunTable.csv`) | 109 runs (1 run per GSM) | 65 | 51 / 58 (from GEO) | 48 / 34 / 23 / 4 |
-| Local `samples.csv` and `se.rds` | 100 | 59 | 46 / 54 | 45 / 30 / 23 / 2 |
-| Local, after the UNK filter in `01_analysis.qmd` | 98 | 57 | 45 / 53 | 45 / 30 / 23 / 0 |
+| Local `samples.csv` (since 2026-12-04; `se.rds` after the re-run) | 109 | 65 | 51 / 58 | 48 / 34 / 23 / 4 |
+| Local before 2026-12-04 (9 runs missing) | 100 | 59 | 46 / 54 | 45 / 30 / 23 / 2 |
+| After the UNK and Pt3 filters in `01`/`02_analysis.qmd` | 103 | 61 | 48 / 55 | 48 / 34 / 21 / 0 |
 
 GEO by visit: Pre = PD 23, SD 16, PRCR 10, UNK 2; On = PD 25, SD 18, PRCR 13, UNK 2.
-Local (n = 100) by visit: Pre = PD 21, SD 14, PRCR 10, UNK 1; On = PD 24, SD 16, PRCR 13, UNK 1.
+Local before 2026-12-04 (n = 100) by visit: Pre = PD 21, SD 14, PRCR 10, UNK 1; On = PD 24, SD 16, PRCR 13, UNK 1.
 Local patients: 40 have both Pre and On, 6 Pre only, 12 On only. Pt109 has two On libraries (prior audit, verified).
 
 - **Tissue**: fresh tumour biopsies. Each biopsy was split into FFPE and RNAlater. **RNA came from the RNAlater portion, not FFPE** (paper, STAR Methods; GEO extract protocol "RNA Later"). GEO `molecule` = total RNA, `source_name` = tumor, `tissue` = melanoma.
@@ -188,7 +189,7 @@ The 100 local samples (`samples.csv` / `se.rds`), ordered by patient then visit.
 | GSM2420319 | SRR5088873 | Pt109 | On | PD | PD | Ipi-P | n/a | 5.43 | same specimen AE527955 |
 | GSM2420320 | SRR5088874 | Pt109 | On | PD | PD | Ipi-P | n/a | 5.0 | same specimen AE527955 |
 
-Not processed locally (in GEO but missing from `samples.csv`, `se.rds` and `data/00_fastq`; these are the first 9 entries of the download list):
+Added on 2026-12-04. These 9 runs failed to download over `ftp://` earlier. They are now in `samples.csv`, with fastq in `data/00_fastq/PRJNA356761_extra/` (the main `data/00_fastq/PRJNA356761` archive is read-only). Run `bash data/00_fastq/PRJNA356761_extra/download.sh`, then Snakemake, to add them to `se.rds`:
 
 | GSM | SRR | title | response | cohort |
 |---|---|---|---|---|
@@ -204,7 +205,7 @@ Not processed locally (in GEO but missing from `samples.csv`, `se.rds` and `data
 
 ## Known caveats
 
-- **9 of 109 GEO samples were never downloaded** (SRR5088813-SRR5088821, table above). This loses 7 evaluable samples, including the complete Pre/On pairs of Pt1 and Pt2. Re-download them to reach the full 109 (prior audit, verified).
+- **9 GEO samples were missing until 2026-12-04** (SRR5088813-SRR5088821, table above). They are now in `samples.csv`, which gives the full 109 once they are downloaded and quantified. They add 7 evaluable samples, including the complete Pre/On pairs of Pt1 and Pt2. After the UNK and Pt3 filters, the Pre set is n = 48 (PD 23, SD 16, PRCR 9) and the On set is n = 54 after collapsing Pt109 (PD 24, SD 18, PRCR 12).
 - **Pre and On biopsies are pooled** in `01_analysis.qmd` (`~0 + group`, group = response, n = 98) and patient pairing is ignored. 40 patients contribute two samples each. The paper ran baseline response DE on Pre samples only and handled on-treatment change with patient-blocked or paired designs. On-treatment biopsies (about week 4) already reflect response-associated immune infiltration, so On-sample response contrasts are descriptive, not predictive (prior audit, verified).
 - **Pt109 has two On libraries from the same specimen**: GSM2420319 (AE527955-6) and GSM2420320 (AE527955-5), both PD. It is unclear whether these are technical replicates or separate aliquots. Collapse them or keep one; they are not independent. The authors' sample table contains only the `AE527955-5` library (= GSM2420320) (prior audit; GitHub).
 - **Pt3 outlier: the paper and the authors' code disagree.** STAR Methods says "Patient 3 was considered an outlier ... and thus removed from subsequent transcriptome analysis". However, in the GitHub `TableS6.A.R`:

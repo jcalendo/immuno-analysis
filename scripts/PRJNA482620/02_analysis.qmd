@@ -1,0 +1,539 @@
+---
+title: PRJNA482620 Gene / TE Subfamily Analysis
+format: html
+author: Gennaro Calendo
+---
+
+Aggregate `rmskProfiler` counts to genes and TE subfamilies and test for differential expression
+by anti-PD-1 response with limma-voom
+
+## Design notes
+
+Zhao et al. (Nat Med 2019, PMID 30742119) is a retrospective series of recurrent glioblastoma
+patients treated with nivolumab or pembrolizumab at Columbia and Northwestern. RNA-seq exists only
+for 17 Columbia patients, from surgeries before and/or after the start of PD-1 blockade. See
+`README.md` and `doc/design-audit.md`.
+
+- **Response is patient-level** and comes from the paper's Supplementary Table 1
+  (`doc/PRJNA482620_zhao2019_clinical.csv`, "Response to PD1?"). A responder met at least one of:
+  (1) tissue resected after PD-1 therapy showed mostly inflammation with few or no tumor cells,
+  or (2) MRI tumor volume stable or shrinking for at least 6 months (paper, Results). This is
+  **not RECIST/RANO**. Of the 17 sequenced patients, 10 are responders and 7 non-responders.
+- **Timepoint is derived from dates.** Each BioSample has `Date of Surgery`; Table S1 has the PD-1
+  start date. Surgeries before the start date are `pre`, after are `post`. This gives 24 pre and
+  10 post libraries. The counts agree with each patient's "Craniotomy, PD1 sequence" except for
+  patient 101 (sequence "C, P" but two post-treatment libraries from 2016-06-15; the paper's
+  Methods confirm patient 101 has two post-therapy samples).
+- **Multi-region libraries are collapsed per surgery.** 4760-D1/4760-D2 (patient 53) and
+  4943-A1/4943-B (patient 101) are labelled "biological replicate" in BioSample but come from
+  the same surgery on the same day. They are summed with `sumTechReps()` (as PRJNA356761 does for
+  Pt109), keeping the first library ID, because they are not independent patients or timepoints.
+  34 libraries become 32 surgery-level columns.
+- **Primary analysis: pre-treatment R vs NR, one sample per patient.** Many patients have 2-3
+  pre-treatment surgeries spread over years (back to the initial resection). The surgery
+  **closest before the PD-1 start** is used, because it best represents the tumor that was
+  treated. 15 patients have a pre-treatment sample: R 8, NR 7 (patients 71 and 103 have only
+  post-treatment tissue). The gap to PD-1 start ranges from 14 to 1210 days.
+- **Secondary, all surgeries with patient blocking.** One cell-means model on
+  `timepoint_response` (pre_NR 14, pre_R 10, post_NR 2, post_R 6 columns) with patient as a
+  blocking factor (`duplicateCorrelation` via `voomLmFit(block = )`). Contrasts:
+  pre R - NR using every pre surgery (sensitivity for the choice above), post R - NR, post - pre
+  within R and within NR, and the difference of changes.
+- **Post-treatment contrasts are descriptive and partly circular.** Response criterion (1) is
+  defined from the histology of the post-treatment resection itself (inflammation, little
+  tumor), so post R vs NR differences are expected by construction. Only 2 non-responders
+  (patients 20 and 53) have post-treatment tissue.
+- **No covariates.** Agent (nivolumab / pembrolizumab), steroids at PD-1 start, concurrent
+  bevacizumab, sex and age vary between patients but n is too small to model them; they are in
+  `colData` and on the MDS plots. All libraries are HiSeq 2000, 2 x 100 bp, about 30 M read
+  pairs each; no batch variable is deposited.
+- **No overlap with PRJNA498500** (Cloughesy 2019): that is a different trial (NCT02852655) at
+  seven other sites, with one resection per patient 2016-2017. Zhao's RNA-seq patients are all
+  from Columbia (surgeries 2012-2016).
+- Model: `voomLmFit(sample.weights = TRUE)` + `eBayes(robust = TRUE)`.
+
+## Set up
+
+```{r}
+suppressPackageStartupMessages(library(coriell))
+suppressPackageStartupMessages(library(here))
+suppressPackageStartupMessages(library(data.table))
+suppressPackageStartupMessages(library(SummarizedExperiment))
+suppressPackageStartupMessages(library(edgeR))
+suppressPackageStartupMessages(library(rmskProfiler))
+
+datafiles <- here("results", "PRJNA482620", "data-files", "02")
+figures <- here("results", "PRJNA482620", "figures", "02")
+rdsfiles <- here("results", "PRJNA482620", "rds-files", "02")
+
+invisible(sapply(c(datafiles, figures, rdsfiles), dir.create, showWarnings = F, recursive = T))
+
+cache_dir <- "/mnt/data/references/GRCh38/rmskProfiler/resources"
+
+# Convert limma results to a data.frame with edgeR-style column names
+limma_to_df <- function(fit, coef) {
+  tt <- limma::topTable(fit, coef = coef, number = Inf, sort.by = "none")
+  tt$feature_id <- rownames(tt)
+  data.table::setnames(
+    tt,
+    c("AveExpr", "P.Value", "adj.P.Val"),
+    c("logCPM", "PValue", "FDR"),
+    skip_absent = TRUE
+  )
+  tt$label <- data.table::fcoalesce(as.character(tt$gene_name), tt$feature_id)
+  tt[, c("feature_id", setdiff(names(tt), "feature_id"))]
+}
+
+design_notes <- c(
+  "Response is patient-level from Zhao et al. 2019 Supplementary Table 1 (doc/PRJNA482620_zhao2019_clinical.csv): responder = post-PD-1 tissue mostly inflammatory with few/no tumor cells OR MRI stable/shrinking >= 6 months. Not RECIST/RANO. 17 sequenced patients: R 10, NR 7.",
+  "Timepoint derived from BioSample 'Date of Surgery' vs Table S1 PD-1 start date: 24 pre, 10 post libraries. Patient 101's sequence in Table S1 is 'C, P' but it has two post libraries (2016-06-15).",
+  "Same-surgery multi-region libraries (4760-D1/D2, patient 53; 4943-A1/B, patient 101; BioSample 'biological replicate') summed with sumTechReps; 34 libraries -> 32 surgery-level columns.",
+  "Primary: pre-treatment R vs NR, one sample per patient = surgery closest before PD-1 start; n = 15 (R 8, NR 7); ~0 + response, no blocking.",
+  "Secondary: all 32 columns, ~0 + timepoint_response (pre_NR 14, pre_R 10, post_NR 2, post_R 6) with patient blocking (duplicateCorrelation); pre R - NR (all pre surgeries), post R - NR, post - pre within R / NR, and the difference of changes.",
+  "Post-treatment R vs NR is descriptive and partly circular: response criterion 1 is defined from post-treatment histology. Only 2 NR patients (20, 53) have post tissue.",
+  "No covariates (agent, steroids, bevacizumab, sex, age vary; n too small). No batch variable deposited.",
+  "No patient overlap with PRJNA498500 (Cloughesy 2019; different trial, sites and years).",
+  "Model: voomLmFit(sample.weights = TRUE) + eBayes(robust = TRUE).",
+  "Aggregated overdispersion was estimated from all loci before the exonic/UTR TE filter; DGEListFromTximeta(divide = TRUE) uses it as an approximation."
+)
+```
+
+## Read in `rmskProfiler` counts
+
+Keep the `Ranges` column. `aggregateCounts()` needs it.
+
+```{r}
+se <- readRDS(here("data", "PRJNA482620", "03_rmskProfiler", "se.rds"))
+```
+
+## Read in metadata and align with SE
+
+BioSample attributes (`doc/PRJNA482620_biosample.csv`): `isolate` is the patient number used in
+the paper, `Date of Surgery` dates each library, and `replicate` marks the multi-region pairs.
+
+```{r}
+metadata <- fread(here("doc", "PRJNA482620_biosample.csv"))
+metadata <- janitor::clean_names(metadata)
+metadata[, `:=`(
+  patient = as.character(isolate),
+  surgery_date = as.IDate(substr(date_of_surgery, 1, 10))
+)]
+stopifnot(!anyDuplicated(metadata$biosample), !anyNA(metadata$surgery_date))
+```
+
+Clinical labels: one row per patient from Supplementary Table 1, joined on `patient`
+(= BioSample `isolate`).
+
+```{r}
+clin_file <- here("doc", "PRJNA482620_zhao2019_clinical.csv")
+if (!file.exists(clin_file)) {
+  stop(
+    "Missing ", clin_file, ". Build it from Zhao et al. 2019 Supplementary Table 1 ",
+    "(https://static-content.springer.com/esm/art%3A10.1038%2Fs41591-019-0349-y/MediaObjects/",
+    "41591_2019_349_MOESM1_ESM.xlsx); see scripts/PRJNA482620/README.md."
+  )
+}
+clinical <- fread(clin_file, colClasses = list(character = "patient"))
+stopifnot(!anyDuplicated(clinical$patient))
+
+metadata <- merge(
+  metadata,
+  clinical[, .(
+    patient, response, pd1_start_date = as.IDate(pd1_start_date), pd1_agent,
+    craniotomy_pd1_sequence, steroids_at_pd1_start, concurrent_bev, best_response_rano,
+    os_days_from_pd1, dead
+  )],
+  by = "patient",
+  all.x = TRUE
+)
+
+metadata[, `:=`(
+  days_from_pd1 = as.integer(surgery_date - pd1_start_date),
+  timepoint = fifelse(surgery_date < pd1_start_date, "pre", "post"),
+  surgery_id = paste0("Pt", patient, "_", surgery_date),
+  agent = fifelse(grepl("pembro", pd1_agent, ignore.case = TRUE), "pembrolizumab", "nivolumab"),
+  steroids = tolower(steroids_at_pd1_start)
+)]
+
+stopifnot(
+  !anyDuplicated(metadata$biosample),
+  all(colnames(se) %chin% metadata$biosample),
+  !anyNA(metadata$response),
+  !anyNA(metadata$timepoint),
+  !any(metadata$days_from_pd1 == 0)
+)
+```
+
+Align with SE object and add as object metadata
+
+```{r}
+setDF(metadata, rownames = metadata$biosample)
+metadata <- metadata[colnames(se), ]
+stopifnot(identical(rownames(metadata), colnames(se)))
+colData(se) <- cbind(colData(se), metadata)
+
+se$response <- factor(se$response, levels = c("NR", "R"))
+se$timepoint <- factor(se$timepoint, levels = c("pre", "post"))
+
+stopifnot(
+  ncol(se) == 34,
+  length(unique(se$patient)) == 17,
+  identical(as.vector(table(se$timepoint, se$response)), c(14L, 3L, 10L, 7L))
+)
+table(se$timepoint, se$response)
+```
+
+## Remove any TEs within exons
+
+```{r}
+# Select hash IDs in exons to drop
+drop_te <- subset(
+  rowData(se),
+  !is.na(Hash) &
+    (hasUnstrandedExonic == TRUE | hasUnstranded3UTR == TRUE | hasUnstranded5UTR == TRUE),
+  select = "Hash",
+  drop = TRUE
+)
+
+se <- se[!rownames(se) %chin% drop_te, ]
+```
+
+## Aggregate to genes and TE subfamilies
+
+```{r}
+agg <- aggregateCounts(
+  se,
+  species = "Hs",
+  te_level = "subfamily",
+  counts_from_abundance = "no",
+  cache = cache_dir
+)
+rowData(agg)$feature_type <- ifelse(grepl("^ENSG", rownames(agg)), "gene", "TE")
+
+rm(se)
+invisible(gc())
+```
+
+## limma-voom pipeline
+
+### Create DGEList and collapse same-surgery libraries
+
+`DGEListFromTximeta(divide = TRUE)` divides the counts by the aggregated overdispersion and sets
+`offset.prior` from the length assay. The aggregated overdispersion was estimated from all loci,
+so after the exonic/UTR TE filter it is an approximation.
+
+The two multi-region libraries from the same surgery (patients 53 and 101) are summed with
+`sumTechReps()`; the merged column keeps the first library's BioSample ID.
+
+```{r}
+stopifnot("Overdispersion" %in% colnames(rowData(agg)))
+
+# DGEListFromTximeta() does not carry colData by itself, so pass it as `samples`
+y <- DGEListFromTximeta(agg, samples = as.data.frame(colData(agg)), divide = TRUE)
+stopifnot(
+  identical(colnames(y), colnames(agg)),
+  identical(y$samples$surgery_id, agg$surgery_id),
+  !is.null(y$offset.prior)
+)
+
+rep_id <- ave(colnames(y), y$samples$surgery_id, FUN = function(x) x[1])
+y <- sumTechReps(y, ID = rep_id)
+
+y$samples$group <- factor(
+  paste(y$samples$timepoint, y$samples$response, sep = "_"),
+  levels = c("pre_NR", "pre_R", "post_NR", "post_R")
+)
+y$samples$patient <- factor(y$samples$patient)
+
+# Primary set: the pre-treatment surgery closest before PD-1 start, one per patient
+y$samples$primary <- FALSE
+pre <- which(y$samples$timepoint == "pre")
+latest <- tapply(pre, as.character(y$samples$patient[pre]), function(i) i[which.max(y$samples$days_from_pd1[i])])
+y$samples$primary[latest] <- TRUE
+
+stopifnot(
+  ncol(y) == 32,
+  !anyDuplicated(y$samples$surgery_id),
+  !anyNA(y$samples$group),
+  identical(as.vector(table(y$samples$group)), c(14L, 10L, 2L, 6L)),
+  sum(y$samples$primary) == 15,
+  !anyDuplicated(y$samples$patient[y$samples$primary]),
+  identical(as.vector(table(y$samples$response[y$samples$primary])), c(7L, 8L))
+)
+table(y$samples$timepoint, y$samples$response)
+```
+
+### Filter for expression
+
+```{r}
+keep <- filterByExpr(y, group = y$samples$group)
+y <- y[keep, , keep.lib.sizes = FALSE]
+table(y$genes$feature_type)
+```
+
+### Compute TMM scaling factors
+
+```{r}
+y <- normLibSizes(y)
+lcpm <- cpm(y, log = TRUE)
+```
+
+### QC
+
+Library sizes
+
+```{r}
+png(here(figures, "library-sizes.png"), width = 12, height = 5, units = "in", res = 300)
+par(mar = c(9, 4, 3, 1))
+barplot(
+  y$samples$lib.size / 1e6,
+  names.arg = y$samples$surgery_id,
+  col = as.integer(y$samples$group),
+  las = 2,
+  cex.names = 0.6,
+  ylab = "Library size (millions)",
+  main = "Library Sizes"
+)
+legend("topright", legend = levels(y$samples$group), fill = palette()[seq_along(levels(y$samples$group))], cex = 0.8)
+dev.off()
+```
+
+Show the MDS plot of the normalized counts. Patient effects are expected to dominate.
+
+```{r}
+mds_vars <- c(
+  "Response" = "response",
+  "Timepoint" = "timepoint",
+  "Patient" = "patient",
+  "Agent" = "agent",
+  "Steroids at PD-1 start" = "steroids",
+  "Sex" = "sex"
+)
+
+png(here(figures, "mds.png"), width = 15, height = 10, units = "in", res = 300)
+par(mfrow = c(2, 3))
+for (i in seq_along(mds_vars)) {
+  f <- factor(y$samples[[mds_vars[i]]])
+  plotMDS(
+    lcpm,
+    col = as.integer(f),
+    pch = ifelse(y$samples$timepoint == "pre", 19, 17),
+    main = paste("By", names(mds_vars)[i])
+  )
+  if (nlevels(f) <= 8) {
+    legend("bottomleft", legend = levels(f), col = palette()[seq_along(levels(f))], pch = 19, cex = 0.8)
+  }
+}
+dev.off()
+```
+
+Show QC plots
+
+```{r}
+png(here(figures, "rle-boxplot.png"), width = 12, height = 6, units = "in", res = 300)
+coriell::plot_boxplot2(lcpm, metadata = y$samples, fill_by = "group", rle = TRUE, las = 2)
+dev.off()
+
+png(here(figures, "lib-density.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_density2(lcpm, metadata = y$samples, col_by = "group")
+dev.off()
+```
+
+### Perform DE testing
+
+Primary fit: pre-treatment R vs NR, one surgery per patient (closest before PD-1 start). TMM
+factors are recomputed on the subset; the expression filter from the full set is kept so that
+features match the secondary fit.
+
+```{r}
+y_pre <- y[, y$samples$primary]
+y_pre$samples$response <- droplevels(y_pre$samples$response)
+y_pre <- normLibSizes(y_pre)
+
+design_pre <- model.matrix(~ 0 + response, data = y_pre$samples)
+colnames(design_pre) <- sub("^response", "", colnames(design_pre))
+stopifnot(
+  ncol(y_pre) == 15,
+  !anyDuplicated(y_pre$samples$patient),
+  all(y_pre$samples$timepoint == "pre"),
+  identical(rownames(design_pre), colnames(y_pre)),
+  limma::is.fullrank(design_pre)
+)
+
+fit_pre <- voomLmFit(y_pre, design = design_pre, sample.weights = TRUE)
+
+contrasts_pre <- limma::makeContrasts(Pre_R_vs_NR = R - NR, levels = design_pre)
+fit_pre2 <- limma::contrasts.fit(fit_pre, contrasts_pre)
+fit_pre2 <- limma::eBayes(fit_pre2, robust = TRUE)
+```
+
+Secondary fit: all 32 surgeries, cell-means model on timepoint x response with patient as a
+blocking factor. The within-patient correlation is estimated by `duplicateCorrelation()` inside
+`voomLmFit()`, so post - pre contrasts use the pairing where it exists (patients 20, 53, 100, 101,
+102 and 104).
+
+```{r}
+design <- model.matrix(~ 0 + group, data = y$samples)
+colnames(design) <- sub("^group", "", colnames(design))
+stopifnot(identical(rownames(design), colnames(y)), limma::is.fullrank(design))
+
+cm <- makeContrasts(
+  pre_r_vs_nr_all = pre_R - pre_NR,
+  post_r_vs_nr = post_R - post_NR,
+  post_vs_pre_r = post_R - pre_R,
+  post_vs_pre_nr = post_NR - pre_NR,
+  r_vs_nr_change = (post_R - pre_R) - (post_NR - pre_NR),
+  levels = design
+)
+
+fit <- voomLmFit(
+  y,
+  design = design,
+  block = y$samples$patient,
+  sample.weights = TRUE
+)
+fit$correlation
+
+fit2 <- contrasts.fit(fit, cm)
+fit2 <- limma::eBayes(fit2, robust = TRUE)
+
+# Combine all results into a list of data.frames
+results <- list(
+  "Pre_R_vs_NR" = limma_to_df(fit_pre2, "Pre_R_vs_NR"),
+  "Pre_R_vs_NR_AllSurgeries" = limma_to_df(fit2, "pre_r_vs_nr_all"),
+  "Post_R_vs_NR" = limma_to_df(fit2, "post_r_vs_nr"),
+  "PostVsPre_R" = limma_to_df(fit2, "post_vs_pre_r"),
+  "PostVsPre_NR" = limma_to_df(fit2, "post_vs_pre_nr"),
+  "R_vs_NR_Change" = limma_to_df(fit2, "r_vs_nr_change")
+)
+
+lapply(results, \(x) table(x$feature_type, x$FDR < 0.1))
+```
+
+Show the voom sample weights. Low weights flag poor-quality samples.
+
+```{r}
+png(here(figures, "voom-sample-weights.png"), width = 12, height = 10, units = "in", res = 300)
+par(mfrow = c(2, 1), mar = c(9, 4, 3, 1))
+barplot(
+  fit_pre$targets$sample.weight,
+  names.arg = y_pre$samples$surgery_id,
+  col = as.integer(y_pre$samples$response),
+  las = 2,
+  cex.names = 0.7,
+  ylab = "Sample weight",
+  main = "Primary fit: pre-treatment, ~0 + response"
+)
+abline(h = 1, lty = 2)
+legend("topright", legend = levels(y_pre$samples$response), fill = palette()[seq_along(levels(y_pre$samples$response))])
+barplot(
+  fit$targets$sample.weight,
+  names.arg = y$samples$surgery_id,
+  col = as.integer(y$samples$group),
+  las = 2,
+  cex.names = 0.6,
+  ylab = "Sample weight",
+  main = "All surgeries: ~0 + group, patient blocked"
+)
+abline(h = 1, lty = 2)
+legend("topright", legend = levels(y$samples$group), fill = palette()[seq_along(levels(y$samples$group))], cex = 0.7)
+dev.off()
+```
+
+Show differential expression plots. One figure per contrast set (pre, post / change), split by
+feature type.
+
+```{r}
+contrast_sets <- list(
+  pre = c(
+    "Pre_R_vs_NR" = "R vs NR (Pre, closest surgery)",
+    "Pre_R_vs_NR_AllSurgeries" = "R vs NR (Pre, all surgeries)"
+  ),
+  post = c(
+    "Post_R_vs_NR" = "R vs NR (Post)",
+    "PostVsPre_R" = "Post vs Pre (R)",
+    "PostVsPre_NR" = "Post vs Pre (NR)",
+    "R_vs_NR_Change" = "R vs NR (Post - Pre change)"
+  )
+)
+
+feature_sets <- list(
+  gene = list(
+    file = "gene",
+    x_axis_limits = c(-10, 10),
+    label_sig = TRUE,
+    lab = "label"
+  ),
+  TE = list(
+    file = "te-subfamily",
+    x_axis_limits = c(-6, 6),
+    label_sig = FALSE,
+    lab = NULL
+  )
+)
+
+for (set_name in names(contrast_sets)) {
+  titles <- contrast_sets[[set_name]]
+
+  for (ft in names(feature_sets)) {
+    opts <- feature_sets[[ft]]
+    dfs <- lapply(names(titles), function(nm) {
+      df <- results[[nm]]
+      df[df$feature_type == ft, ]
+    })
+
+    png(
+      here(figures, paste0("differential-expression_", set_name, "_", opts$file, ".png")),
+      width = 6 * length(titles),
+      height = 10,
+      units = "in",
+      res = 300
+    )
+    par(mfrow = c(2, length(titles)), mar = c(6, 4, 3, 1))
+    for (i in seq_along(titles)) {
+      coriell::plot_volcano2(
+        dfs[[i]],
+        lab = opts$lab,
+        fdr = 0.1,
+        label_sig = opts$label_sig,
+        x_axis_limits = opts$x_axis_limits,
+        main = titles[[i]]
+      )
+    }
+    for (i in seq_along(titles)) {
+      coriell::plot_md2(
+        dfs[[i]],
+        lab = opts$lab,
+        fdr = 0.1,
+        label_sig = opts$label_sig,
+        y_axis_limits = opts$x_axis_limits,
+        main = titles[[i]]
+      )
+    }
+    dev.off()
+  }
+}
+```
+
+## Save the final SE object for meta-analysis
+
+All 32 surgery-level columns are saved; `colData(processed)$primary` marks the 15 samples of the
+primary pre-treatment fit. `fit`, `design` and `contrasts` are lists with one entry per fit
+(`pre`, `all`).
+
+```{r}
+processed <- SummarizedExperiment(
+  assays = list(counts = y$counts, logcounts = lcpm),
+  colData = y$samples,
+  rowData = y$genes,
+  metadata = list(
+    results = results,
+    fit = list(pre = fit_pre2, all = fit2),
+    design = list(pre = design_pre, all = design),
+    contrasts = list(pre = contrasts_pre, all = cm),
+    design_notes = design_notes
+  )
+)
+
+saveRDS(processed, here(rdsfiles, "processed-se.rds"))
+```

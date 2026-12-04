@@ -1,0 +1,380 @@
+---
+title: PRJNA1224435 Analysis
+format: html
+author: Gennaro Calendo
+---
+
+Transcript (ENST) and individual TE-locus differential expression with `edgeR` quasi-likelihood
+tests
+
+## Design notes
+
+The sample set and the design logic follow `02_analysis.qmd` (see its "Design notes" and
+`README.md` in this folder). This script works at the transcript + TE-locus level and uses `edgeR`
+(`glmQLFit()` / `glmQLFTest()`, `robust = TRUE`) instead of limma-voom.
+
+- **Metadata:** patient, visit and response from the GEO series matrix; sex, number of cycles and
+  PNI from the paper's Supplementary Table 7 (`doc/PRJNA1224435_clinical.csv`).
+- **Pre** = diagnostic biopsy; **Post** = surgical resection after neoadjuvant cemiplimab.
+  **Response is pathologic** (R < 10% viable tumour in the resection, NR > 50%), so Post R vs NR
+  reflects tumour content and is descriptive only.
+- **One profile per patient per visit.** 02 keeps the 66 Post libraries individually and blocks
+  on patient. `edgeR` has no random effects, so here all libraries of a patient at the same visit
+  are summed with `sumTechReps()` (a pseudo-bulk of the resection or of the two Pre libraries of
+  P1604 and P1854). The merged column keeps the first GSM ID in column order.
+- **Final n = 53 profiles (39 patients):** Pre NR 5 / R 10; Post NR 11 / R 27. Patients with both
+  visits: R 10, NR 4.
+- **Three fits:**
+  1. **Pre** (primary, predictive): Pre profiles only, `~ 0 + response`. Contrast R - NR.
+  2. **Post** (descriptive): Post profiles only, `~ 0 + response`. Contrast R - NR.
+  3. **Change** (paired): all 53 profiles, `~ patient + Post_NR + Post_R`, where each
+     `Post_<response>` column is 1 for the Post profile of a patient with that response. The
+     change is estimated only from the 14 patients with both visits. Contrasts: Post - Pre within
+     R, within NR, and the difference.
+- **No batch covariate** (single protocol and platform). Sex and PNI are not modelled (see 02).
+- **logcounts** in the saved object are TMM log-CPMs (no batch correction needed).
+- FFPE, ribo-depleted total RNA: intronic TE loci and RNA degradation can drive TE-locus results.
+
+## Set up
+
+```{r}
+suppressPackageStartupMessages(library(coriell))
+suppressPackageStartupMessages(library(here))
+suppressPackageStartupMessages(library(data.table))
+suppressPackageStartupMessages(library(SummarizedExperiment))
+suppressPackageStartupMessages(library(edgeR))
+
+datafiles <- here("results", "PRJNA1224435", "data-files", "01")
+figures <- here("results", "PRJNA1224435", "figures", "01")
+rdsfiles <- here("results", "PRJNA1224435", "rds-files", "01")
+
+invisible(sapply(c(datafiles, figures, rdsfiles), dir.create, showWarnings = F, recursive = T))
+
+design_notes <- c(
+  "Same sample set and design logic as 02_analysis.qmd; edgeR QL (robust = TRUE) on transcripts + individual TE loci.",
+  "Patient, visit and response from the GEO series matrix; sex, cycles and PNI from Supplementary Table 7 (doc/PRJNA1224435_clinical.csv).",
+  "Pre = diagnostic biopsy; Post = post-neoadjuvant surgical resection. Response is pathologic (R < 10% viable tumour, NR > 50%).",
+  "All libraries of a patient at the same visit summed with sumTechReps (02 keeps Post libraries separate and blocks on patient).",
+  "Final n = 53 profiles (39 patients): Pre NR 5 / R 10; Post NR 11 / R 27. Paired patients: R 10, NR 4.",
+  "Pre fit: Pre only, ~0 + response (primary, predictive).",
+  "Post fit: Post only, ~0 + response (descriptive; response is defined by tumour content of this tissue).",
+  "Change fit: all profiles, ~patient + Post_NR + Post_R (patient as fixed block).",
+  "No batch covariate; sex (both Pre females are NR) and PNI (part of the mechanism) not modelled.",
+  "logcounts = TMM logCPM (no batch correction).",
+  "FFPE, ribo-depleted total RNA (reverse-stranded): intronic TE loci and RNA degradation can drive TE-locus results."
+)
+```
+
+## Read in `rmskProfiler` counts
+
+```{r}
+se <- readRDS(here("data", "PRJNA1224435", "03_rmskProfiler", "se.rds"))
+rowData(se)$Ranges <- NULL
+```
+
+## Read in metadata and align with SE
+
+Patient, visit and response are GEO characteristics. Patient-level clinical variables come from
+the paper's Supplementary Table 7.
+
+```{r}
+metadata <- fread(here("doc", "PRJNA1224435_geo_characteristics.csv"))
+metadata <- janitor::clean_names(metadata)
+
+metadata[, `:=`(
+  patient = ch_patient_id,
+  visit = fcase(
+    ch_sample_collection_time == "Pre-treatment", "Pre",
+    ch_sample_collection_time == "Post-treatment", "Post"
+  ),
+  response = fcase(
+    ch_response == "Responders", "R",
+    ch_response == "Non-responders", "NR"
+  )
+)]
+
+clinical <- fread(here("doc", "PRJNA1224435_clinical.csv"))
+metadata <- merge(
+  metadata,
+  clinical[, .(
+    patient = patient_id,
+    path_response = response,
+    sex,
+    n_cycles = number_of_cycles,
+    pni = perineural_invasion_status
+  )],
+  by = "patient",
+  all.x = TRUE
+)
+
+stopifnot(
+  !anyDuplicated(metadata$gsm),
+  all(colnames(se) %chin% metadata$gsm),
+  !anyNA(metadata$visit),
+  !anyNA(metadata$response),
+  !anyNA(metadata$sex),
+  identical(
+    unique(metadata[, .(response, path_response)])[order(response)]$path_response,
+    c("PD", "CR/MPR")
+  )
+)
+```
+
+Align with SE object and add as object metadata
+
+```{r}
+setDF(metadata, rownames = metadata$gsm)
+metadata <- metadata[colnames(se), ]
+stopifnot(identical(rownames(metadata), colnames(se)))
+colData(se) <- cbind(colData(se), metadata)
+```
+
+## Set factor levels
+
+```{r}
+se$response <- factor(se$response, levels = c("NR", "R"))
+se$visit <- factor(se$visit, levels = c("Pre", "Post"))
+se$patient_visit <- paste(se$patient, se$visit, sep = "_")
+
+stopifnot(
+  ncol(se) == 83,
+  !anyNA(se$response),
+  !anyNA(se$visit),
+  !anyNA(se$patient),
+  identical(as.vector(table(se$visit, se$response)), c(5L, 20L, 12L, 46L))
+)
+table(se$visit, se$response)
+```
+
+## Remove any TEs within exons
+
+```{r}
+# Select hash IDs in exons to drop
+drop_te <- subset(
+  rowData(se),
+  !is.na(Hash) &
+    (hasUnstrandedExonic == TRUE | hasUnstranded3UTR == TRUE | hasUnstranded5UTR == TRUE),
+  select = "Hash",
+  drop = TRUE
+)
+
+se <- se[!rownames(se) %chin% drop_te, ]
+```
+
+## `edgeR` pipeline
+
+### Create DGEList and sum libraries per patient and visit
+
+```{r}
+y <- SE2DGEList(se)
+stopifnot(
+  identical(colnames(y), colnames(se)),
+  identical(as.character(y$samples$patient), as.character(se$patient))
+)
+
+rep_id <- ave(colnames(y), y$samples$patient_visit, FUN = function(x) x[1])
+y <- sumTechReps(y, ID = rep_id)
+
+y$samples$group <- factor(
+  paste(y$samples$visit, y$samples$response, sep = "_"),
+  levels = c("Pre_NR", "Pre_R", "Post_NR", "Post_R")
+)
+y$samples$patient <- factor(y$samples$patient)
+
+stopifnot(
+  ncol(y) == 53,
+  !anyDuplicated(y$samples$patient_visit),
+  !anyNA(y$samples$group),
+  identical(as.vector(table(y$samples$group)), c(5L, 10L, 11L, 27L))
+)
+table(y$samples$visit, y$samples$response)
+```
+
+### Filter for expression
+
+```{r}
+keep <- filterByExpr(y, group = y$samples$group)
+y <- y[keep, , keep.lib.sizes = FALSE]
+```
+
+### Compute TMM scaling factors
+
+```{r}
+y <- normLibSizes(y)
+```
+
+Show the MDS plot of the normalized counts.
+
+```{r}
+png(here(figures, "mds.png"), width = 20, height = 5, units = "in", res = 300)
+par(mfrow = c(1, 4))
+for (v in c("response", "visit", "sex", "pni")) {
+  f <- factor(y$samples[[v]])
+  plotMDS(y, col = as.integer(f), pch = 19, main = paste("By", v))
+  legend("bottomleft", legend = levels(f), col = palette()[seq_along(levels(f))], pch = 19)
+}
+dev.off()
+```
+
+Show QC plots
+
+```{r}
+lcpm <- cpm(y, log = TRUE)
+
+png(here(figures, "rle-boxplot.png"), width = 12, height = 6, units = "in", res = 300)
+coriell::plot_boxplot2(lcpm, metadata = y$samples, fill_by = "group", rle = TRUE, las = 2)
+dev.off()
+
+png(here(figures, "lib-density.png"), width = 9, height = 6, units = "in", res = 300)
+coriell::plot_density2(lcpm, metadata = y$samples, col_by = "group")
+dev.off()
+```
+
+### Perform DE testing
+
+Three `edgeR` QL fits (see Design notes). Response is patient-level, so it cannot be estimated
+alongside a fixed patient factor. The between-patient response contrasts are therefore fit within
+each visit (one profile per patient), and the within-patient Post - Pre change is fit with patient
+as a fixed blocking factor.
+
+```{r}
+# Pre and Post fits: one profile per patient, ~0 + response
+fit_visit <- function(v) {
+  yv <- y[, y$samples$visit == v]
+  stopifnot(!anyDuplicated(as.character(yv$samples$patient)))
+  d <- model.matrix(~ 0 + response, data = yv$samples)
+  colnames(d) <- sub("^response", "", colnames(d))
+  stopifnot(identical(rownames(d), colnames(yv)), limma::is.fullrank(d), nrow(d) > ncol(d))
+  list(y = yv, design = d)
+}
+
+pre <- fit_visit("Pre")
+post <- fit_visit("Post")
+
+cm_visit <- makeContrasts(r_vs_nr = R - NR, levels = pre$design)
+stopifnot(identical(colnames(pre$design), colnames(post$design)))
+
+fit_pre <- glmQLFit(pre$y, design = pre$design, robust = TRUE)
+fit_post <- glmQLFit(post$y, design = post$design, robust = TRUE)
+
+# Change fit: patient as a fixed block, Post effect per response group
+design_chg <- model.matrix(~patient, data = y$samples)
+colnames(design_chg)[1] <- "Intercept"
+for (r in levels(y$samples$response)) {
+  design_chg <- cbind(
+    design_chg,
+    as.integer(y$samples$visit == "Post" & y$samples$response == r)
+  )
+  colnames(design_chg)[ncol(design_chg)] <- paste0("Post_", r)
+}
+
+# Every Post_<response> effect must be supported by at least one patient with both visits
+paired <- names(which(table(y$samples$patient) == 2))
+stopifnot(
+  identical(rownames(design_chg), colnames(y)),
+  limma::is.fullrank(design_chg),
+  nrow(design_chg) > ncol(design_chg),
+  identical(as.vector(table(y$samples$response[y$samples$visit == "Post" & y$samples$patient %in% paired])), c(4L, 10L))
+)
+
+cm_chg <- makeContrasts(
+  post_vs_pre_r = Post_R,
+  post_vs_pre_nr = Post_NR,
+  r_vs_nr_change = Post_R - Post_NR,
+  levels = design_chg
+)
+
+fit_chg <- glmQLFit(y, design = design_chg, robust = TRUE)
+
+c(pre = fit_pre$df.residual[1], post = fit_post$df.residual[1], change = fit_chg$df.residual[1])
+
+# Combine all results into a list of data.frames
+results <- list(
+  "Pre_R_vs_NR" = edger_to_df(glmQLFTest(fit_pre, contrast = cm_visit[, "r_vs_nr"])),
+  "Post_R_vs_NR" = edger_to_df(glmQLFTest(fit_post, contrast = cm_visit[, "r_vs_nr"])),
+  "PostVsPre_R" = edger_to_df(glmQLFTest(fit_chg, contrast = cm_chg[, "post_vs_pre_r"])),
+  "PostVsPre_NR" = edger_to_df(glmQLFTest(fit_chg, contrast = cm_chg[, "post_vs_pre_nr"])),
+  "R_vs_NR_Change" = edger_to_df(glmQLFTest(fit_chg, contrast = cm_chg[, "r_vs_nr_change"]))
+)
+```
+
+Show differential expression plots. One figure per contrast set (response, change), split into
+transcripts and TE loci.
+
+```{r}
+contrast_sets <- list(
+  response = c(
+    "Pre_R_vs_NR" = "R vs NR (Pre)",
+    "Post_R_vs_NR" = "R vs NR (Post)"
+  ),
+  change = c(
+    "PostVsPre_R" = "Post vs Pre (R)",
+    "PostVsPre_NR" = "Post vs Pre (NR)",
+    "R_vs_NR_Change" = "R vs NR (Post - Pre change)"
+  )
+)
+
+feature_sets <- list(
+  tx = list(is_tx = TRUE, x_axis_limits = c(-10, 10)),
+  te = list(is_tx = FALSE, x_axis_limits = c(-6, 6))
+)
+
+for (set_name in names(contrast_sets)) {
+  titles <- contrast_sets[[set_name]]
+
+  for (ft in names(feature_sets)) {
+    opts <- feature_sets[[ft]]
+    dfs <- lapply(names(titles), function(nm) {
+      df <- results[[nm]]
+      df[(df$feature_id %like% "^ENST") == opts$is_tx, ]
+    })
+
+    png(
+      here(figures, paste0("differential-expression_", set_name, "_", ft, ".png")),
+      width = 6 * length(titles),
+      height = 10,
+      units = "in",
+      res = 300
+    )
+    par(mfrow = c(2, length(titles)), mar = c(6, 4, 3, 1))
+    for (i in seq_along(titles)) {
+      coriell::plot_volcano2(
+        dfs[[i]],
+        fdr = 0.05,
+        x_axis_limits = opts$x_axis_limits,
+        main = titles[[i]]
+      )
+    }
+    for (i in seq_along(titles)) {
+      coriell::plot_md2(
+        dfs[[i]],
+        fdr = 0.05,
+        y_axis_limits = opts$x_axis_limits,
+        main = titles[[i]]
+      )
+    }
+    dev.off()
+  }
+}
+```
+
+## Save the final SE object for meta-analysis
+
+`fit`, `design` and `contrasts` are lists with one entry per fit (`pre`, `post`, `change`).
+
+```{r}
+processed <- SummarizedExperiment(
+  assays = list(counts = y$counts, logcounts = lcpm),
+  colData = y$samples,
+  rowData = y$genes,
+  metadata = list(
+    results = results,
+    fit = list(pre = fit_pre, post = fit_post, change = fit_chg),
+    design = list(pre = pre$design, post = post$design, change = design_chg),
+    contrasts = list(pre = cm_visit, post = cm_visit, change = cm_chg),
+    design_notes = design_notes
+  )
+)
+
+saveRDS(processed, here(rdsfiles, "processed-se.rds"))
+```
