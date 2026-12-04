@@ -143,3 +143,18 @@ target/
 profile_default/
 ipython_config.py
 .Rproj.user
+
+# Claude Code: local settings and the empty placeholder files its sandbox creates
+.claude/
+scripts/.claude/
+.mcp.json
+scripts/.mcp.json
+/.bash_profile
+/.bashrc
+/.gitconfig
+/.gitmodules
+/.idea
+/.profile
+/.ripgreprc
+/.zprofile
+/.zshrc
